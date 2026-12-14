@@ -1,11 +1,9 @@
 import { z } from "zod";
-export const credentialsSchema = z.object({
-  email: z.string().trim().email("Введите корректный email"),
-  password: z
-    .string()
-    .min(8, "Не менее 8 символов")
-    .max(128, "Не более 128 символов"),
-});
+export const emailSchema = z.string().trim().max(254, "Введите корректный email").email("Введите корректный email");
+export const passwordSchema = z.string()
+  .min(8, "Не менее 8 символов")
+  .max(128, "Не более 128 символов");
+export const credentialsSchema = z.object({ email: emailSchema, password: passwordSchema });
 export const registrationSchema = credentialsSchema
   .extend({ confirmation: z.string() })
   .refine((v) => v.password === v.confirmation, {

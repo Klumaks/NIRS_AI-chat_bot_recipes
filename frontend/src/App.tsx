@@ -6,6 +6,7 @@ import { AppShell } from "./components/AppShell";
 import { AuthPage } from "./pages/AuthPage";
 import { RagPage } from "./pages/RagPage";
 import { ChatPage } from "./pages/ChatPage";
+import { ProfilePage } from "./pages/ProfilePage";
 import { UsersPage, ActivityPage, DiagnosticPage } from "./pages/AdminPages";
 import { Brand } from "./components/Brand";
 import { Loading } from "./components/UI";
@@ -56,6 +57,7 @@ export function App() {
               }
             >
               <Route path="/chat" element={<ChatPage />} />
+              <Route path="/profile" element={<ProfilePage />} />
               <Route path="/chat/:chatId" element={<ChatPage />} />
               <Route
                 path="/chat/:chatId/recipe/:recipeId"

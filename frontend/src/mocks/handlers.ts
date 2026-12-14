@@ -13,6 +13,7 @@ import { ragRecipeSchema, recipeKey, validateJsonl } from "../lib/rag";
 import type { RagRecipeInput } from "../lib/rag";
 import { API_BASE } from "../api/client";
 import { credentialsSchema, userSchema, filtersSchema } from "../lib/forms";
+import { credentialsPatchSchema, profilePatchSchema } from "../lib/profile";
 import { matchesFilters, validateFilters } from "../lib/filters";
 import { candidates, ingredientTerms } from "./fixtures";
 import {
@@ -21,6 +22,7 @@ import {
   makeUser,
   digest,
   publicUser,
+  selfUser,
   uid,
   now,
   ownerOf,
@@ -179,7 +181,7 @@ type Resolver = (
   cookies: Record<string, string | undefined>,
   rid: string,
 ) => Promise<Response>;
-function route(method: "get" | "post" | "put" | "delete", path: string, fn: Resolver) {
+function route(method: "get" | "post" | "put" | "patch" | "delete", path: string, fn: Resolver) {
   return http[method](API_BASE + path, async ({ request, cookies }) => {
     const rid = uid();
     await delay(120);
@@ -267,6 +269,10 @@ function importText(b: Record<string, unknown>) {
   if (typeof b.text !== "string") fail(400, "VALIDATION_ERROR", "Передайте текст JSONL в поле text.");
   return b.text as string;
 }
+const expiredSession = { "set-cookie": "chef_session=; Max-Age=0; Path=/; SameSite=Lax" };
+const credentialWindowMs = 15 * 60 * 1000;
+const maxCredentialFailures = 5;
+
 export const handlers = [
   route("put", "/admin/rag/recipes/:id", async (req, c, rid) => {
     admin(await readState(), c);
@@ -337,8 +343,54 @@ export const handlers = [
     return json(result, rid, 201);
   }),
   route("get", "/auth/me", async (_r, c, rid) =>
-    json(publicUser(user(await readState(), c)), rid),
+    json(selfUser(user(await readState(), c)), rid),
   ),
+  route("patch", "/auth/me", async (req, c, rid) => {
+    user(await readState(), c);
+    const parsed = profilePatchSchema.safeParse(await body(req));
+    if (!parsed.success) return fail(400, "VALIDATION_ERROR", parsed.error.issues[0].message);
+    const profile = await updateState((state) => {
+      const current = user(state, c);
+      Object.assign(current, parsed.data);
+      return selfUser(current);
+    });
+    return json(profile, rid);
+  }),
+  route("patch", "/auth/me/credentials", async (req, c) => {
+    const original = user(await readState(), c);
+    const parsed = credentialsPatchSchema.safeParse(await body(req));
+    if (!parsed.success) return fail(400, "VALIDATION_ERROR", parsed.error.issues[0].message);
+    const { current_password, email, new_password } = parsed.data;
+    const matches = (await digest(current_password, original.salt)) === original.digest;
+    const replacementSalt = matches && new_password !== undefined ? uid() : undefined;
+    const replacementDigest = replacementSalt ? await digest(new_password!, replacementSalt) : undefined;
+    const result = await updateState((state) => {
+      const current = user(state, c);
+      const failures = state.credentialFailures ??= {};
+      const time = Date.now();
+      const recent = (failures[current.user_id] ?? []).filter((entry) => time - entry < credentialWindowMs);
+      if (recent.length >= maxCredentialFailures)
+        return fail(429, "TOO_MANY_ATTEMPTS", "Слишком много попыток. Повторите позже.");
+      if (!matches || original.digest !== current.digest) {
+        failures[current.user_id] = [...recent, time];
+        return "incorrect";
+      }
+      if (email && state.users.some((entry) => entry.user_id !== current.user_id && entry.email === email))
+        return fail(409, "EMAIL_EXISTS", "Этот email уже зарегистрирован.");
+      if (email) current.email = email;
+      if (replacementSalt && replacementDigest) {
+        current.salt = replacementSalt;
+        current.digest = replacementDigest;
+      }
+      delete failures[current.user_id];
+      for (const [session, owner] of Object.entries(state.sessions)) {
+        if (owner === current.user_id) delete state.sessions[session];
+      }
+      return "changed";
+    });
+    if (result === "incorrect") return fail(403, "INVALID_CURRENT_PASSWORD", "Неверный текущий пароль.");
+    return new HttpResponse(null, { status: 204, headers: expiredSession });
+  }),
   route("post", "/auth/login", async (req, _c, rid) => {
     const parsed = credentialsSchema.safeParse(await body(req));
     if (!parsed.success)
@@ -349,11 +401,15 @@ export const handlers = [
     if (!u || (await digest(value.password, u.salt)) !== u.digest)
       fail(401, "INVALID_CREDENTIALS", "Неверный email или пароль.");
     const session = uid();
-    await updateState((st) => {
-      st.sessions[session] = u!.user_id;
-      event(st, u!, "login", rid);
+    const profile = await updateState((st) => {
+      const current = st.users.find((entry) => entry.user_id === u!.user_id);
+      if (!current || current.email !== u!.email || current.digest !== u!.digest)
+        return fail(401, "INVALID_CREDENTIALS", "Неверный email или пароль.");
+      st.sessions[session] = current.user_id;
+      event(st, current, "login", rid);
+      return selfUser(current);
     });
-    return json(publicUser(u!), rid, 200, {
+    return json(profile, rid, 200, {
       "set-cookie": "chef_session=" + session + "; Path=/; SameSite=Lax",
     });
   }),
@@ -385,9 +441,7 @@ export const handlers = [
     });
     return new HttpResponse(null, {
       status: 204,
-      headers: {
-        "set-cookie": "chef_session=; Max-Age=0; Path=/; SameSite=Lax",
-      },
+      headers: expiredSession,
     });
   }),
   route("get", "/chats", async (_r, c, rid) => {

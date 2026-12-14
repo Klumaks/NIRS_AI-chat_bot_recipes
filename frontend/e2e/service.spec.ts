@@ -12,15 +12,118 @@ async function credentials(page: Page, role: "user" | "admin") {
   await page.getByRole("button", { name: "Демо · доступ и сценарии" }).click();
   return { email, password };
 }
-async function login(page: Page, role: "user" | "admin" = "user") {
-  await page.goto("/login");
+async function login(page: Page, role: "user" | "admin" = "user", destination = "/chat") {
+  if (destination === "/chat") await page.goto("/login");
   const c = await credentials(page, role);
   await page.getByLabel("Электронная почта").fill(c.email);
   await page.getByLabel("Пароль", { exact: true }).fill(c.password);
   await page.getByRole("button", { name: "Войти", exact: true }).click();
-  await expect(page).toHaveURL(/\/chat$/);
+  await expect(page).toHaveURL((url) => url.pathname === destination);
   return c;
 }
+test("profile, avatar, credentials and theme work across reload and login", async ({ page, isMobile }, testInfo) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error" && !/40[13] \(/.test(message.text())) pageErrors.push(message.text());
+  });
+  await page.goto("/profile");
+  await expect(page).toHaveURL(/\/login$/);
+  const credentials = await login(page, "user", "/profile");
+  await expect(page.getByRole("heading", { name: "Мой профиль" })).toBeVisible();
+  await expect(page.getByText(credentials.email, { exact: true }).last()).toBeVisible();
+
+  const png = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 32;
+    const context = canvas.getContext("2d")!;
+    context.fillStyle = "#bf7e4f";
+    context.fillRect(0, 0, 32, 32);
+    return canvas.toDataURL("image/png").split(",")[1];
+  });
+  const account = page.getByRole("link", { name: "Мой профиль" });
+  await expect(account).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(account.locator(".account-avatar")).toHaveCSS("border-radius", "50%");
+  await expect(account.locator("img")).toHaveCount(0);
+  const picker = page.getByLabel("Выбрать фото");
+  await expect(picker.locator("..")).toHaveCSS("border-radius", "50%");
+  await page.screenshot({ path: testInfo.outputPath("profile-no-avatar.png"), fullPage: !isMobile });
+  await page.getByLabel("Ник", { exact: true }).fill("Саша");
+  await picker.focus();
+  const [chooser] = await Promise.all([page.waitForEvent("filechooser"), picker.press("Enter")]);
+  await chooser.setFiles({
+    name: "avatar.png", mimeType: "image/png", buffer: Buffer.from(png, "base64"),
+  });
+  await expect(page.getByLabel("Заменить фото")).toBeAttached();
+  await page.getByRole("button", { name: "Сохранить профиль" }).click();
+  await expect(page.getByRole("status")).toContainText("Профиль сохранён");
+  await expect(account.locator("img")).toHaveAttribute("src", /^data:image\/jpeg;base64,/);
+
+  await page.screenshot({ path: testInfo.outputPath("profile-light.png"), fullPage: !isMobile });
+  const theme = page.getByRole("button", { name: "Тёмная тема" });
+  await expect(theme).toHaveAttribute("aria-pressed", "false");
+  await theme.click();
+  await page.reload();
+  await expect(theme).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByLabel("Ник", { exact: true })).toHaveValue("Саша");
+  await expect(account.locator("img")).toHaveCount(1);
+  const hasOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+  expect(hasOverflow).toBe(false);
+  if (!isMobile) await expect(page.locator(".history-list li").first()).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("profile-dark.png"), fullPage: !isMobile });
+  const removePhoto = page.getByRole("button", { name: "Удалить фото" });
+  await removePhoto.focus();
+  await removePhoto.press("Enter");
+  await expect(page.getByLabel("Выбрать фото")).toBeAttached();
+  await page.getByRole("button", { name: "Сохранить профиль" }).click();
+  await expect(page.getByRole("status")).toContainText("Профиль сохранён");
+  await page.reload();
+  await expect(account.locator("img")).toHaveCount(0);
+
+  const nextEmail = "updated@example.test";
+  const nextPassword = "Updated123!";
+  await page.getByLabel("Новый email").fill(nextEmail);
+  await page.getByLabel("Новый пароль", { exact: true }).fill(nextPassword);
+  await page.getByLabel("Повторите новый пароль").fill(nextPassword);
+  await page.getByLabel("Текущий пароль").fill("Incorrect123!");
+  const update = page.getByRole("button", { name: "Обновить данные для входа" });
+  await update.click();
+  await expect(page.getByRole("alert")).toContainText("Неверный текущий пароль");
+  await page.getByLabel("Текущий пароль").fill(credentials.password);
+  await update.click();
+  await expect(page).toHaveURL(/\/login\?credentials=updated$/);
+  await expect(page.getByRole("status")).toContainText("Данные обновлены");
+  await expect(theme).toHaveAttribute("aria-pressed", "true");
+  await page.getByLabel("Электронная почта").fill(nextEmail);
+  await page.getByLabel("Пароль", { exact: true }).fill(nextPassword);
+  await page.getByRole("button", { name: "Войти", exact: true }).click();
+  await account.click();
+  await expect(page.getByText(nextEmail, { exact: true }).last()).toBeVisible();
+  await expect(page.getByLabel("Ник", { exact: true })).toHaveValue("Саша");
+  await theme.click();
+  await expect(theme).toHaveAttribute("aria-pressed", "false");
+  expect(pageErrors).toEqual([]);
+});
+
+test("dark theme applies through the admin and chat screens", async ({ page, isMobile }, testInfo) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error" && !message.text().includes("401 (Unauthorized)")) errors.push(message.text());
+  });
+  await login(page, "admin");
+  await page.getByRole("button", { name: "Тёмная тема" }).click();
+  await expect(page.getByRole("heading", { name: "Что приготовим сегодня?" })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("chat-dark.png"), fullPage: true });
+  if (isMobile) await page.getByRole("button", { name: "Открыть историю" }).click();
+  await page.getByRole("link", { name: "Пользователи", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Пользователи", exact: true })).toBeVisible();
+  await expect(page.locator("html")).toHaveCSS("color-scheme", "dark");
+  await expect(page.getByRole("table")).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("admin-dark.png"), fullPage: !isMobile });
+  expect(errors).toEqual([]);
+});
+
 test("user flow, filters, history, repeat login and deletion", async ({
   page,
   isMobile,

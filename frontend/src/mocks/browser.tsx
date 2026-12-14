@@ -52,8 +52,8 @@ function DemoPanel({ access }: { access: DemoAccess[] }) {
           <section className="demo-panel" aria-label="Настройки демонстрации">
             <h2>Учебный доступ</h2>
             <p>
-              Скопируйте email и пароль в форму входа. Это постоянные учебные
-              доступы из README; после перезагрузки они не меняются.
+              Здесь исходные учебные доступы. Если вы меняли email или пароль в
+              профиле, используйте новые данные или сбросьте демонстрацию.
             </p>
             {access.map((a) => (
               <div className="demo-access" key={a.email}>
