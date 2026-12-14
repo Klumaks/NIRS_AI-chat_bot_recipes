@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import httpx
-from conftest import db_dump
+from conftest import RECIPES, db_dump
 
+from chef_server.app import build_llm
+from chef_server.config import Settings
 from chef_server.llm import build_messages, parse_answer
 
 
@@ -127,6 +129,7 @@ def test_question_answer_sources_and_prompt(client_factory, fake_llm):
     req = fake_llm.requests[-1]
     assert req["headers"]["authorization"] == "Bearer secret-key"
     assert req["body"]["model"] == "test-model" and req["body"]["response_format"] == {"type": "json_object"}
+    assert "reasoning_effort" not in req["body"]
     system = req["body"]["messages"][0]["content"]
     assert "2. Обжарить 10 минут." in system and "Вода: 300 мл" in system and "не выдумывай" in system.lower()
     assert req["body"]["messages"][-1] == {"role": "user", "content": "Что делать на втором шаге?"}
@@ -144,6 +147,18 @@ def test_question_answer_sources_and_prompt(client_factory, fake_llm):
     assert roles == ["system", "user", "assistant", "user"]
     # ключ не попадает в журнал и диагностику
     assert "secret-key" not in str(api.get("/chats/" + sel["chat_id"]).json())
+
+
+def test_llm_passes_reasoning_effort_from_environment(monkeypatch, fake_llm):
+    monkeypatch.setenv("CHEF_LLM_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("CHEF_LLM_BASE_URL", "http://llm.test/v1")
+    monkeypatch.setenv("CHEF_LLM_MODEL", "qwen3.5:9b")
+    monkeypatch.setenv("CHEF_LLM_REASONING_EFFORT", "none")
+    llm = build_llm(Settings.from_env())
+    monkeypatch.setattr(llm, "_transport", httpx.MockTransport(fake_llm.handler))
+
+    assert llm.answer(RECIPES[0], [], "Что делать на втором шаге?").status == "answered"
+    assert fake_llm.requests[-1]["body"]["reasoning_effort"] == "none"
 
 
 def test_llm_failure_then_retry_without_duplicate(client_factory, fake_llm, settings):
@@ -259,6 +274,18 @@ def test_history_persists_and_isolated(client_factory, make_admin):
     assert a.get("/chats/" + sel["chat_id"]).status_code == 200  # чат цел после попыток
 
 
+def test_recipe_changed_during_generation(client_factory, fake_llm):
+    api = client_factory()
+    api.register_login("change@test.ru")
+    sel = _start(api)
+    conv = _choose(api, sel)["conversation_id"]
+    fake_llm.on_call = lambda: _choose(api, sel, 2)
+    r = api.post(f"/conversations/{conv}/messages", {"message_id": "late", "text": "Вопрос"})
+    assert r.status_code == 409 and r.json()["error"]["code"] == "RECIPE_UNAVAILABLE"
+    chat = api.get("/chats/" + sel["chat_id"]).json()
+    assert all(m["message_id"] != "late" for m in chat["messages"])
+
+
 def test_delete_chat_and_late_answer(client_factory, fake_llm, settings):
     api = client_factory()
     api.register_login("del@test.ru")
@@ -276,10 +303,10 @@ def test_delete_chat_and_late_answer(client_factory, fake_llm, settings):
     ids = [c["chat_id"] for c in api.get("/chats").json()["items"]]
     assert ids == [keep["chat_id"]]
     from chef_server.db import connect
-    conn = connect(settings.db_path)
-    left = conn.execute("SELECT COUNT(*) FROM messages WHERE chat_id = ?", (sel["chat_id"],)).fetchone()[0]
-    left += conn.execute("SELECT COUNT(*) FROM conversations WHERE chat_id = ?", (sel["chat_id"],)).fetchone()[0]
-    left += conn.execute("SELECT COUNT(*) FROM selections WHERE chat_id = ?", (sel["chat_id"],)).fetchone()[0]
+    conn = connect(settings.database_url)
+    left = conn.execute("SELECT COUNT(*) AS total FROM messages WHERE chat_id = %s", (sel["chat_id"],)).fetchone()["total"]
+    left += conn.execute("SELECT COUNT(*) AS total FROM conversations WHERE chat_id = %s", (sel["chat_id"],)).fetchone()["total"]
+    left += conn.execute("SELECT COUNT(*) AS total FROM selections WHERE chat_id = %s", (sel["chat_id"],)).fetchone()["total"]
     conn.close()
     assert left == 0
     r = api.delete("/chats/" + keep["chat_id"])
@@ -294,7 +321,7 @@ def test_base_corpus_rebuild_keeps_snapshot_questions(client_factory, app, setti
     sel = _start(api)
     conv = _choose(api, sel, 1)["conversation_id"]
     api.post(f"/conversations/{conv}/messages", {"message_id": "v1", "text": "Вопрос"})
-    app.state.search = make_service(build_searcher(version="test-corpus-v2"), settings.db_path)
+    app.state.search = make_service(build_searcher(version="test-corpus-v2"), settings.database_url)
     chat = api.get("/chats/" + sel["chat_id"]).json()
     assert chat["resume_status"] == "ready" and chat["selected_recipe"]["corpus_version"] == "test-corpus-v1"
     assert any(m["message_id"] == "v1" for m in chat["messages"])

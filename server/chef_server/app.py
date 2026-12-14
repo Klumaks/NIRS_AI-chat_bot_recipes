@@ -2,6 +2,7 @@
 раздача собранного фронтенда с SPA fallback."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from contextlib import asynccontextmanager
@@ -10,11 +11,13 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
+from psycopg import OperationalError
+from psycopg_pool import PoolTimeout
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .activity import ActivityLog
 from .config import Settings
-from .db import init_db, new_id
+from .db import create_pool, init_db, new_id
 from .errors import ApiError
 from .llm import LLMClient
 from .routes_admin import router as admin_router
@@ -39,22 +42,26 @@ def _error(request: Request, status: int, code: str, message: str, source_url: s
 
 def build_llm(s: Settings) -> LLMClient:
     return LLMClient(s.llm_provider, s.llm_base_url, s.llm_api_key, s.llm_model, s.llm_timeout_s,
-                     s.llm_temperature, s.llm_json_mode, s.llm_context_chars, s.llm_history_messages)
+                     s.llm_temperature, s.llm_json_mode, s.llm_context_chars, s.llm_history_messages,
+                     reasoning_effort=s.llm_reasoning_effort, max_tokens=s.llm_max_tokens)
 
 
 def create_app(settings: Settings | None = None, search: SearchService | None = None,
                llm: LLMClient | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     search = search or SearchService(settings.search_dir, settings.corpus_path, settings.search_mode,
-                                     settings.db_path)
+                                     settings.database_url)
     llm = llm or build_llm(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        init_db(settings.db_path)
-        if settings.search_preload and not search.ready:
-            threading.Thread(target=search.load, name="search-load", daemon=True).start()
-        yield
+        init_db(settings.database_url)
+        with create_pool(settings.database_url) as pool:
+            if settings.search_preload and not search.ready:
+                threading.Thread(target=search.load, name="search-load", daemon=True).start()
+            if settings.llm_warmup and llm.configured:
+                await asyncio.to_thread(llm.warmup)
+            yield {"db_pool": pool}
 
     app = FastAPI(title="ИИ-шеф API", version="1.0.0", lifespan=lifespan,
                   docs_url=API_PREFIX + "/docs", openapi_url=API_PREFIX + "/openapi.json", redoc_url=None)
@@ -63,6 +70,7 @@ def create_app(settings: Settings | None = None, search: SearchService | None = 
     app.state.llm = llm
     app.state.activity = ActivityLog(settings.activity_retention_days)
     app.state.limiter = LoginLimiter(settings.login_max_failures, settings.login_window_minutes)
+    app.state.credentials_limiter = LoginLimiter(settings.login_max_failures, settings.login_window_minutes)
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):
@@ -95,6 +103,12 @@ def create_app(settings: Settings | None = None, search: SearchService | None = 
             return _error(request, 405, "METHOD_NOT_ALLOWED", "Метод не поддерживается для этого маршрута.")
         return _error(request, exc.status_code, "HTTP_ERROR", "Не удалось выполнить запрос.")
 
+    @app.exception_handler(PoolTimeout)
+    @app.exception_handler(OperationalError)
+    async def db_unavailable(request: Request, exc: Exception):
+        log.warning("PostgreSQL недоступен, request_id=%s", request.state.request_id)
+        return _error(request, 503, "DATABASE_UNAVAILABLE", "База данных временно недоступна.")
+
     @app.exception_handler(Exception)
     async def internal(request: Request, exc: Exception):
         log.exception("Необработанная ошибка, request_id=%s", getattr(request.state, "request_id", "?"))
@@ -106,7 +120,9 @@ def create_app(settings: Settings | None = None, search: SearchService | None = 
     @app.get(API_PREFIX + "/health")
     def health(request: Request):
         """Диагностика запуска без секретов: готов ли поиск, какая версия корпуса, настроена ли LLM."""
-        return {"status": "ok", "search": search.status,
+        with request.state.db_pool.connection() as conn:
+            conn.execute("SELECT 1")
+        return {"status": "ok", "database": {"engine": "postgresql", "ready": True}, "search": search.status,
                 "llm": {"configured": llm.configured, "provider": settings.llm_provider,
                         "model": llm.model if llm.configured else None},
                 "request_id": request.state.request_id}

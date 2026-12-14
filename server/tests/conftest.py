@@ -8,18 +8,22 @@ LLM подменяется на уровне HTTP (httpx.MockTransport): раб�
 from __future__ import annotations
 
 import json
+import os
 import sys
+import uuid
 from pathlib import Path
 
 import httpx
 import pytest
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from chef_server.app import create_app  # noqa: E402
 from chef_server.config import Settings  # noqa: E402
-from chef_server.db import connect  # noqa: E402
+from chef_server.db import DEFAULT_DATABASE_URL, connect  # noqa: E402
 from chef_server.llm import LLMClient  # noqa: E402
 from chef_server.search_adapter import SearchService  # noqa: E402
 
@@ -103,15 +107,23 @@ def searcher():
 @pytest.fixture
 def settings(tmp_path):
     s = Settings()
-    s.db_path = tmp_path / "test.sqlite3"
+    base_url = os.getenv("CHEF_TEST_DATABASE_URL", DEFAULT_DATABASE_URL)
+    schema = "chef_test_" + uuid.uuid4().hex
+    with connect(base_url) as conn:
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+    s.database_url = make_conninfo(base_url, options=f"-csearch_path={schema}")
     s.search_preload = False
     s.serve_frontend = False
     s.frontend_dist = tmp_path / "no-dist"
-    return s
+    try:
+        yield s
+    finally:
+        with connect(base_url) as conn:
+            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
-def make_service(searcher, db_path, corpus_name="test_corpus"):
-    svc = SearchService(SEARCH_DIR, None, "lemma", db_path)
+def make_service(searcher, database_url, corpus_name="test_corpus"):
+    svc = SearchService(SEARCH_DIR, None, "lemma", database_url)
     svc.use_searcher(searcher, corpus_name)
     return svc
 
@@ -120,7 +132,7 @@ def make_service(searcher, db_path, corpus_name="test_corpus"):
 def app(settings, searcher, fake_llm):
     llm = LLMClient("openai_compatible", "http://llm.test/v1", "secret-key", "test-model", 5, 0.2, True,
                     12000, 10, transport=httpx.MockTransport(fake_llm.handler))
-    return create_app(settings, search=make_service(searcher, settings.db_path), llm=llm)
+    return create_app(settings, search=make_service(searcher, settings.database_url), llm=llm)
 
 
 class Api:
@@ -167,8 +179,8 @@ def make_admin(settings):
     def make(email="root@ai-chef.test", password="RootPass123"):
         from chef_server.db import init_db
         from chef_server.routes_auth import create_account
-        init_db(settings.db_path)
-        conn = connect(settings.db_path)
+        init_db(settings.database_url)
+        conn = connect(settings.database_url)
         try:
             create_account(conn, email, password, "admin")
         finally:
@@ -179,7 +191,7 @@ def make_admin(settings):
 
 def db_dump(settings) -> str:
     """Всё содержимое журнала и диагностики одной строкой — для поиска утечек текста."""
-    conn = connect(settings.db_path)
+    conn = connect(settings.database_url)
     try:
         rows = [dict(r) for r in conn.execute("SELECT * FROM events")]
         rows += [dict(r) for r in conn.execute("SELECT * FROM diagnostics")]

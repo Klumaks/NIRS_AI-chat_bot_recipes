@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import math
-import sqlite3
+from psycopg import Connection
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Iterator
 
 from fastapi import Request
 
-from .db import connect, now
+from .db import now
 from .errors import auth_required, forbidden, validation
 from .security import iso, parse_iso, token_hash, utcnow
 
@@ -23,12 +23,9 @@ class CurrentUser:
     session_hash: str
 
 
-def get_conn(request: Request) -> Iterator[sqlite3.Connection]:
-    conn = connect(request.app.state.settings.db_path)
-    try:
+def get_conn(request: Request) -> Iterator[Connection]:
+    with request.state.db_pool.connection() as conn:
         yield conn
-    finally:
-        conn.close()
 
 
 def rid(request: Request) -> str:
@@ -39,7 +36,7 @@ def ok(request: Request, data: dict) -> dict:
     return {**data, "request_id": rid(request)}
 
 
-def resolve_user(request: Request, conn: sqlite3.Connection) -> CurrentUser | None:
+def resolve_user(request: Request, conn: Connection) -> CurrentUser | None:
     settings = request.app.state.settings
     token = request.cookies.get(settings.session_cookie)
     if not token:
@@ -47,20 +44,20 @@ def resolve_user(request: Request, conn: sqlite3.Connection) -> CurrentUser | No
     h = token_hash(token)
     row = conn.execute(
         "SELECT s.expires_at, s.last_seen_at, u.user_id, u.email, u.role, u.created_at "
-        "FROM sessions s JOIN users u ON u.user_id = s.user_id WHERE s.token_hash = ?", (h,)).fetchone()
+        "FROM sessions s JOIN users u ON u.user_id = s.user_id WHERE s.token_hash = %s", (h,)).fetchone()
     if not row:
         return None
     t = utcnow()
     idle_limit = parse_iso(row["last_seen_at"]) + timedelta(hours=settings.session_idle_hours)
     if parse_iso(row["expires_at"]) <= t or idle_limit <= t:
-        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (h,))
+        conn.execute("DELETE FROM sessions WHERE token_hash = %s", (h,))
         return None
     if t - parse_iso(row["last_seen_at"]) > timedelta(minutes=5):
-        conn.execute("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?", (iso(t), h))
+        conn.execute("UPDATE sessions SET last_seen_at = %s WHERE token_hash = %s", (iso(t), h))
     return CurrentUser(row["user_id"], row["email"], row["role"], row["created_at"], h)
 
 
-def require_user(request: Request, conn: sqlite3.Connection) -> CurrentUser:
+def require_user(request: Request, conn: Connection) -> CurrentUser:
     user = resolve_user(request, conn)
     if user is None:
         raise auth_required()
@@ -68,7 +65,7 @@ def require_user(request: Request, conn: sqlite3.Connection) -> CurrentUser:
     return user
 
 
-def require_admin(request: Request, conn: sqlite3.Connection) -> CurrentUser:
+def require_admin(request: Request, conn: Connection) -> CurrentUser:
     user = require_user(request, conn)
     if user.role != "admin":
         raise forbidden()

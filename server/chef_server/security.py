@@ -35,7 +35,7 @@ def normalize_email(value) -> str:
     if not isinstance(value, str):
         raise validation("Введите корректный email")
     email = value.strip().lower()
-    if len(email) > 254 or not EMAIL_RE.match(email):
+    if len(email) > 254 or "\x00" in email or not EMAIL_RE.match(email):
         raise validation("Введите корректный email")
     return email
 

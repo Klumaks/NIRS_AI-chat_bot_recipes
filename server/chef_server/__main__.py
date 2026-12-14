@@ -4,6 +4,7 @@
     python -m chef_server --host 0.0.0.0 --port 8000 --reload
     python -m chef_server create-admin --email admin@example.com   # первый admin, пароль вводится скрыто
     python -m chef_server init-db               # создать/обновить схему БД
+    python -m chef_server migrate-sqlite --source data/chef.sqlite3
     python -m chef_server rag-status            # изменения каталога администратором по версиям корпуса
     python -m chef_server rag-export --base-key "<ключ>" --out admin.jsonl   # перенос после пересборки
     python -m chef_server rag-drop --base-key "<ключ>"                         # убрать перенесённые изменения
@@ -23,7 +24,7 @@ from .security import check_password_policy, normalize_email
 
 
 def _create_admin(settings: Settings, email: str, password_stdin: bool) -> int:
-    init_db(settings.db_path)
+    init_db(settings.database_url)
     try:
         email = normalize_email(email)
         if password_stdin:
@@ -34,7 +35,7 @@ def _create_admin(settings: Settings, email: str, password_stdin: bool) -> int:
                 print("Пароли не совпадают", file=sys.stderr)
                 return 1
         check_password_policy(password)
-        conn = connect(settings.db_path)
+        conn = connect(settings.database_url)
         try:
             user = create_account(conn, email, password, "admin")
         finally:
@@ -47,8 +48,8 @@ def _create_admin(settings: Settings, email: str, password_stdin: bool) -> int:
 
 
 def _rag_status(settings: Settings) -> int:
-    init_db(settings.db_path)
-    conn = connect(settings.db_path)
+    init_db(settings.database_url)
+    conn = connect(settings.database_url)
     try:
         rows = conn.execute("SELECT c.base_key, COUNT(*) AS changes, MAX(c.revision) AS revision, "
                             "COUNT(DISTINCT c.recipe_id) AS recipes FROM rag_changes c GROUP BY c.base_key").fetchall()
@@ -64,9 +65,9 @@ def _rag_status(settings: Settings) -> int:
 def _rag_export(settings: Settings, base_key: str, out: str) -> int:
     """Живые записи администратора (последняя версия, без удалённых) в формате импорта JSONL."""
     import json
-    conn = connect(settings.db_path)
+    conn = connect(settings.database_url)
     try:
-        rows = conn.execute("SELECT recipe_id, op, record_json FROM rag_changes WHERE base_key = ? "
+        rows = conn.execute("SELECT recipe_id, op, record_json FROM rag_changes WHERE base_key = %s "
                             "ORDER BY recipe_id, revision", (base_key,)).fetchall()
     finally:
         conn.close()
@@ -87,12 +88,9 @@ def _rag_export(settings: Settings, base_key: str, out: str) -> int:
 
 
 def _rag_drop(settings: Settings, base_key: str) -> int:
-    conn = connect(settings.db_path)
-    try:
-        n = conn.execute("DELETE FROM rag_changes WHERE base_key = ?", (base_key,)).rowcount
-        conn.execute("DELETE FROM rag_state WHERE base_key = ?", (base_key,))
-    finally:
-        conn.close()
+    with connect(settings.database_url) as conn, conn.transaction():
+        n = conn.execute("DELETE FROM rag_changes WHERE base_key = %s", (base_key,)).rowcount
+        conn.execute("DELETE FROM rag_state WHERE base_key = %s", (base_key,))
     print(f"Удалено изменений: {n}. Снимки старых чатов в БД не затронуты.")
     return 0
 
@@ -107,6 +105,8 @@ def main(argv=None) -> int:
     a.add_argument("--email", required=True)
     a.add_argument("--password-stdin", action="store_true", help="прочитать пароль из stdin (для скриптов)")
     sub.add_parser("init-db", help="создать схему БД")
+    migration = sub.add_parser("migrate-sqlite", help="перенести SQLite в пустую базу PostgreSQL")
+    migration.add_argument("--source", required=True, help="файл старой SQLite")
     sub.add_parser("rag-status", help="изменения каталога по версиям корпуса")
     e = sub.add_parser("rag-export", help="выгрузить записи администратора в JSONL")
     e.add_argument("--base-key", required=True)
@@ -117,6 +117,25 @@ def main(argv=None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = Settings.from_env()
+    if args.cmd == "migrate-sqlite":
+        import sqlite3
+        from pathlib import Path
+
+        import psycopg
+
+        from .migrate_sqlite import migrate
+        try:
+            counts = migrate(Path(args.source), settings.database_url)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        except (OSError, sqlite3.Error, psycopg.Error) as exc:
+            # COPY может включать содержимое строки в текст исключения.
+            print(f"Перенос отменён ({type(exc).__name__}). Проверьте файл, соединение и схему.", file=sys.stderr)
+            return 1
+        print("Перенесено строк:", counts)
+        print("Сессии не перенесены. Войдите заново.")
+        return 0
     if args.cmd == "create-admin":
         return _create_admin(settings, args.email, args.password_stdin)
     if args.cmd == "rag-status":
@@ -126,8 +145,8 @@ def main(argv=None) -> int:
     if args.cmd == "rag-drop":
         return _rag_drop(settings, args.base_key)
     if args.cmd == "init-db":
-        init_db(settings.db_path)
-        print(f"БД готова: {settings.db_path}")
+        init_db(settings.database_url)
+        print("База PostgreSQL готова.")
         return 0
 
     import uvicorn

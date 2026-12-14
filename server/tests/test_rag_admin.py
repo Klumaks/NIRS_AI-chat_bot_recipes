@@ -45,6 +45,26 @@ def _ids(api, text):
     return r.json(), [i["recipe_id"] for i in r.json()["items"]]
 
 
+def test_promote_sample_preserves_colliding_recipe(settings):
+    from chef_server.db import connect, dumps
+    from promote_sample import promote
+
+    cat = make_service(build_searcher(), settings.database_url, "corpus").cat
+    source_key = f"{VERSION}|sample_corpus|2"
+    with connect(settings.database_url) as conn:
+        conn.execute("INSERT INTO rag_state VALUES (%s,1,4)", (source_key,))
+        conn.execute("INSERT INTO rag_changes VALUES (%s,1,3,'upsert',%s,NULL,'t')", (source_key, dumps(NEW)))
+        with pytest.raises(ValueError):
+            promote(conn, cat, {1, 3})
+        assert promote(conn, cat, {1, 2}) == {3: 9}
+        with pytest.raises(ValueError):
+            promote(conn, cat, {1, 2})
+    loaded = make_service(build_searcher(), settings.database_url, "corpus").cat
+    assert loaded.stale_rows == 0 and loaded.next_id == 10
+    assert loaded.full(3, loaded.revision)["title"] == RECIPES[2]["title"]
+    assert loaded.full(9, loaded.revision)["steps"] == NEW["steps"]
+
+
 def test_roles_before_body(client_factory):
     guest = client_factory()
     user = client_factory()
@@ -225,7 +245,7 @@ def test_restart_replays_changes(client_factory, make_admin, settings, searcher,
     _put(admin, 1, {"title": "Рис с шафраном", "url": item["url"],
                     "ingredients": [{"name": "Рис"}, {"name": "Шафран"}], "expected_version": VERSION})
     before = admin.get("/admin/rag?limit=100").json()
-    app2 = create_app(settings, search=make_service(build_searcher(), settings.db_path), llm=None)
+    app2 = create_app(settings, search=make_service(build_searcher(), settings.database_url), llm=None)
     from conftest import Api
     api2 = Api(app2)
     email, pw = "root@ai-chef.test", "RootPass123"
@@ -298,7 +318,7 @@ def test_stale_overlay_blocks_writes_and_cli_export(client_factory, make_admin, 
     _put(admin, item["recipe_id"], {"title": "Изменённый", "url": item["url"],
                                     "ingredients": [{"name": "Рис"}, {"name": "Сыр"}], "expected_version": VERSION})
     rebuilt = [dict(r) for r in RECIPES[:6]]  # Александра пересобрала корпус: другая версия и состав
-    app2 = create_app(settings, search=make_service(build_searcher(rebuilt, "test-corpus-v2"), settings.db_path), llm=None)
+    app2 = create_app(settings, search=make_service(build_searcher(rebuilt, "test-corpus-v2"), settings.database_url), llm=None)
     from conftest import Api
     api2 = Api(app2)
     api2.post("/auth/login", {"email": "root@ai-chef.test", "password": "RootPass123"})
@@ -310,7 +330,7 @@ def test_stale_overlay_blocks_writes_and_cli_export(client_factory, make_admin, 
     assert r.status_code == 409 and r.json()["error"]["code"] == "CATALOG_STALE"
     api2.close()
 
-    env = {"CHEF_DB_PATH": str(settings.db_path), "PATH": "/usr/bin:/bin"}
+    env = {"CHEF_DATABASE_URL": str(settings.database_url), "PATH": "/usr/bin:/bin"}
     status = subprocess.run([sys.executable, "-m", "chef_server", "rag-status"], cwd=SERVER, env=env,
                             capture_output=True, text=True, check=True).stdout
     key = status.split("\t")[0]
@@ -322,7 +342,7 @@ def test_stale_overlay_blocks_writes_and_cli_export(client_factory, make_admin, 
     assert {r["title"] for r in rows} == {"Изменённый", NEW["title"]}
     subprocess.run([sys.executable, "-m", "chef_server", "rag-drop", "--base-key", key], cwd=SERVER, env=env,
                    check=True, capture_output=True)
-    app3 = create_app(settings, search=make_service(build_searcher(rebuilt, "test-corpus-v2"), settings.db_path), llm=None)
+    app3 = create_app(settings, search=make_service(build_searcher(rebuilt, "test-corpus-v2"), settings.database_url), llm=None)
     api3 = Api(app3)
     api3.post("/auth/login", {"email": "root@ai-chef.test", "password": "RootPass123"})
     r = api3.post("/admin/rag/import", {"text": out.read_text("utf-8")})

@@ -7,12 +7,12 @@
 from __future__ import annotations
 
 import json
-import sqlite3
+from psycopg import Connection
 
 from fastapi import APIRouter, Body, Depends, Request, Response
 
 from .activity import Trace
-from .db import Tx, dumps, new_id, now
+from .db import dumps, new_id, now
 from .deps import (CurrentUser, as_object, clean_title, get_conn, ok, page_params, parse_filters,
                    require_user, rid)
 from .errors import ApiError, llm_unavailable, not_found, validation
@@ -25,10 +25,11 @@ MAX_TEXT = 2000
 
 
 # ------------------------------------------------------------------------------ помощники
-def _owned_selection(conn, user: CurrentUser, selection_id: str):
+def _owned_selection(conn, user: CurrentUser, selection_id: str, *, lock: bool = False):
     row = conn.execute(
         "SELECT s.*, c.products_text, c.user_id FROM selections s JOIN chats c ON c.chat_id = s.chat_id "
-        "WHERE s.selection_id = ? AND c.user_id = ?", (selection_id, user.user_id)).fetchone()
+        "WHERE s.selection_id = %s AND c.user_id = %s" + (" FOR UPDATE OF c" if lock else ""),
+        (selection_id, user.user_id)).fetchone()
     if not row:
         raise not_found("Подбор не найден или недоступен.")
     return row
@@ -74,12 +75,12 @@ def _snapshot(request: Request, conn, trace: Trace, user_id: str, sel, event: st
 
 # ------------------------------------------------------------------------------ подбор
 @router.post("/selections", status_code=201)
-def create_selection(request: Request, payload=Body(None), conn: sqlite3.Connection = Depends(get_conn)):
+def create_selection(request: Request, payload=Body(None), conn: Connection = Depends(get_conn)):
     user = require_user(request, conn)
     body = as_object(payload)
     text = body.get("products_text")
     text = text.strip() if isinstance(text, str) else ""
-    if not text or len(text) > MAX_TEXT:
+    if not text or "\x00" in text or len(text) > MAX_TEXT:
         raise validation("Перечислите продукты (до 2000 символов).")
     search = request.app.state.search
     trace = Trace(rid(request))
@@ -102,16 +103,16 @@ def create_selection(request: Request, payload=Body(None), conn: sqlite3.Connect
     trace.info["corpus_version"] = version
     chat_id, selection_id, t = new_id(), new_id(), now()
     with trace.stage("Сохранение чата и снимка кандидатов"):
-        with Tx(conn):
+        with conn.transaction():
             conn.execute("INSERT INTO chats(chat_id, user_id, title, products_text, created_at, updated_at) "
-                         "VALUES (?,?,?,?,?,?)", (chat_id, user.user_id, clean_title(text), text, t, t))
+                         "VALUES (%s,%s,%s,%s,%s,%s)", (chat_id, user.user_id, clean_title(text), text, t, t))
             conn.execute("INSERT INTO selections(selection_id, chat_id, corpus_version, filters_json, items_json,"
                          " total, request_id, created_at, updated_at, base_key, catalog_revision, candidates)"
-                         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                          (selection_id, chat_id, version, "{}", dumps(items), total, rid(request), t, t,
                           cat.base_key, revision, pack_ids(ids)))
             for role, msg in (("user", text), ("assistant", _summary_text(total, False))):
-                conn.execute("INSERT INTO messages(message_id, chat_id, role, text, created_at) VALUES (?,?,?,?,?)",
+                conn.execute("INSERT INTO messages(message_id, chat_id, role, text, created_at) VALUES (%s,%s,%s,%s,%s)",
                              (new_id(), chat_id, role, msg, now()))
     trace.skip("LLM")
     request.app.state.activity.record(conn, trace, "search", user.user_id)
@@ -121,7 +122,7 @@ def create_selection(request: Request, payload=Body(None), conn: sqlite3.Connect
 
 @router.post("/selections/{selection_id}/filter")
 def filter_selection(selection_id: str, request: Request, payload=Body(None),
-                     conn: sqlite3.Connection = Depends(get_conn)):
+                     conn: Connection = Depends(get_conn)):
     user = require_user(request, conn)
     body = as_object(payload)
     if "filters" not in body:
@@ -142,13 +143,13 @@ def filter_selection(selection_id: str, request: Request, payload=Body(None),
     trace.info["candidate_ids"] = [i["recipe_id"] for i in items]
     t = now()
     with trace.stage("Сохранение фильтров"):
-        with Tx(conn):
+        with conn.transaction():
             # Чат могли удалить, пока шла фильтрация: запоздалый ответ не восстанавливает его.
-            _owned_selection(conn, user, selection_id)
-            conn.execute("UPDATE selections SET filters_json = ?, items_json = ?, total = ?, request_id = ?,"
-                         " updated_at = ? WHERE selection_id = ?",
+            _owned_selection(conn, user, selection_id, lock=True)
+            conn.execute("UPDATE selections SET filters_json = %s, items_json = %s, total = %s, request_id = %s,"
+                         " updated_at = %s WHERE selection_id = %s",
                          (dumps(filters), dumps(items), total, rid(request), t, selection_id))
-            conn.execute("UPDATE chats SET updated_at = ? WHERE chat_id = ?", (t, sel["chat_id"]))
+            conn.execute("UPDATE chats SET updated_at = %s WHERE chat_id = %s", (t, sel["chat_id"]))
     trace.skip("LLM")
     request.app.state.activity.record(conn, trace, "filter", user.user_id)
     return {"chat_id": sel["chat_id"], "selection_id": selection_id, "corpus_version": sel["corpus_version"],
@@ -157,7 +158,7 @@ def filter_selection(selection_id: str, request: Request, payload=Body(None),
 
 @router.post("/selections/{selection_id}/recipe")
 def select_recipe(selection_id: str, request: Request, payload=Body(None),
-                  conn: sqlite3.Connection = Depends(get_conn)):
+                  conn: Connection = Depends(get_conn)):
     user = require_user(request, conn)
     body = as_object(payload)
     recipe_id = body.get("recipe_id")
@@ -189,15 +190,15 @@ def select_recipe(selection_id: str, request: Request, payload=Body(None),
     full["missing_ingredients"] = shown[recipe_id]["missing_ingredients"]
     conversation_id, t = new_id(), now()
     with trace.stage("Снимок рецепта и новая ветка вопросов"):
-        with Tx(conn):
-            _owned_selection(conn, user, selection_id)
+        with conn.transaction():
+            _owned_selection(conn, user, selection_id, lock=True)
             conn.execute("INSERT INTO conversations(conversation_id, chat_id, recipe_id, corpus_version, recipe_json,"
-                         " created_at) VALUES (?,?,?,?,?,?)",
+                         " created_at) VALUES (%s,%s,%s,%s,%s,%s)",
                          (conversation_id, sel["chat_id"], recipe_id, full["corpus_version"], dumps(full), t))
-            conn.execute("UPDATE chats SET active_conversation_id = ?, updated_at = ? WHERE chat_id = ?",
+            conn.execute("UPDATE chats SET active_conversation_id = %s, updated_at = %s WHERE chat_id = %s",
                          (conversation_id, t, sel["chat_id"]))
             conn.execute("INSERT INTO messages(message_id, chat_id, conversation_id, role, text, recipe_id, created_at)"
-                         " VALUES (?,?,?,?,?,?,?)",
+                         " VALUES (%s,%s,%s,%s,%s,%s,%s)",
                          (new_id(), sel["chat_id"], conversation_id, "assistant",
                           f"Выбран рецепт «{full['title']}». Можно задавать вопросы по его шагам.", recipe_id, t))
     trace.skip("LLM")
@@ -212,51 +213,55 @@ def _answer_payload(chat_id: str, message_id: str, row) -> dict:
 
 
 def _existing_answer(conn, chat_id: str, conversation_id: str, message_id: str):
-    q = conn.execute("SELECT conversation_id, role FROM messages WHERE chat_id = ? AND message_id = ?",
+    q = conn.execute("SELECT conversation_id, role FROM messages WHERE chat_id = %s AND message_id = %s",
                      (chat_id, message_id)).fetchone()
     if not q:
         return None
     if q["conversation_id"] != conversation_id or q["role"] != "user":
         raise validation("Этот message_id уже использован для другого сообщения.")
-    return conn.execute("SELECT * FROM messages WHERE chat_id = ? AND reply_to = ? AND role = 'assistant'",
+    return conn.execute("SELECT * FROM messages WHERE chat_id = %s AND reply_to = %s AND role = 'assistant'",
                         (chat_id, message_id)).fetchone()
 
 
 @router.post("/conversations/{conversation_id}/messages")
-def ask(conversation_id: str, request: Request, payload=Body(None), conn: sqlite3.Connection = Depends(get_conn)):
-    user = require_user(request, conn)
-    body = as_object(payload)
-    text, message_id = body.get("text"), body.get("message_id")
-    if (not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT
-            or not isinstance(message_id, str) or not (0 < len(message_id) <= 100)):
-        raise validation("Укажите вопрос (до 2000 символов) и message_id.")
-    text = text.strip()
-    conv = conn.execute(
-        "SELECT v.*, c.active_conversation_id FROM conversations v JOIN chats c ON c.chat_id = v.chat_id "
-        "WHERE v.conversation_id = ? AND c.user_id = ?", (conversation_id, user.user_id)).fetchone()
-    if not conv:
-        raise not_found("Диалог не найден или недоступен.")
-    chat_id = conv["chat_id"]
-    existing = _existing_answer(conn, chat_id, conversation_id, message_id)
-    if existing:  # повтор того же вопроса: без второго экземпляра сообщения
-        return ok(request, _answer_payload(chat_id, message_id, existing))
+def ask(conversation_id: str, request: Request, payload=Body(None)):
+    # Во время генерации моделью соединение доступно остальным запросам.
+    pool = request.state.db_pool
+    with pool.connection() as conn:
+        user = require_user(request, conn)
+        body = as_object(payload)
+        text, message_id = body.get("text"), body.get("message_id")
+        if (not isinstance(text, str) or not text.strip() or "\x00" in text or len(text) > MAX_TEXT
+                or not isinstance(message_id, str) or "\x00" in message_id or not (0 < len(message_id) <= 100)):
+            raise validation("Укажите вопрос (до 2000 символов) и message_id.")
+        text = text.strip()
+        conv = conn.execute(
+            "SELECT v.*, c.active_conversation_id FROM conversations v JOIN chats c ON c.chat_id = v.chat_id "
+            "WHERE v.conversation_id = %s AND c.user_id = %s", (conversation_id, user.user_id)).fetchone()
+        if not conv:
+            raise not_found("Диалог не найден или недоступен.")
+        chat_id = conv["chat_id"]
+        existing = _existing_answer(conn, chat_id, conversation_id, message_id)
+        if existing:  # повтор того же вопроса: без второго экземпляра сообщения
+            return ok(request, _answer_payload(chat_id, message_id, existing))
 
-    st = request.app.state
-    recipe = json.loads(conv["recipe_json"])
-    trace = Trace(rid(request))
-    trace.info.update(selected_recipe_id=conv["recipe_id"], corpus_version=conv["corpus_version"],
-                      index_version=None, normalization_mode=None)  # вопрос использует снимок, не индекс
-    if conv["active_conversation_id"] != conversation_id:
-        _fail(request, conn, trace, "question", user.user_id,
-              ApiError(409, "RECIPE_UNAVAILABLE", "Выбрано другое блюдо: вопросы задаются по текущему рецепту."))
-    if not recipe.get("steps"):  # снимок без шагов продолжать нельзя (не создаётся сервером)
-        _fail(request, conn, trace, "question", user.user_id,
-              ApiError(409, "RECIPE_UNAVAILABLE",
-                       "Сохранённый рецепт доступен только для чтения. Начните новый подбор."))
-    with trace.stage("Контекст выбранного рецепта и ветки"):
-        history = [{"role": r["role"], "text": r["text"]} for r in conn.execute(
-            "SELECT role, text FROM messages WHERE conversation_id = ? AND (role = 'user' OR reply_to IS NOT NULL)"
-            " ORDER BY seq", (conversation_id,))]
+        st = request.app.state
+        recipe = json.loads(conv["recipe_json"])
+        trace = Trace(rid(request))
+        trace.info.update(selected_recipe_id=conv["recipe_id"], corpus_version=conv["corpus_version"],
+                          index_version=None, normalization_mode=None)  # вопрос использует снимок, не индекс
+        if conv["active_conversation_id"] != conversation_id:
+            _fail(request, conn, trace, "question", user.user_id,
+                  ApiError(409, "RECIPE_UNAVAILABLE", "Выбрано другое блюдо: вопросы задаются по текущему рецепту."))
+        if not recipe.get("steps"):  # снимок без шагов продолжать нельзя (не создаётся сервером)
+            _fail(request, conn, trace, "question", user.user_id,
+                  ApiError(409, "RECIPE_UNAVAILABLE",
+                           "Сохранённый рецепт доступен только для чтения. Начните новый подбор."))
+        with trace.stage("Контекст выбранного рецепта и ветки"):
+            history = [{"role": r["role"], "text": r["text"]} for r in conn.execute(
+                "SELECT role, text FROM messages WHERE conversation_id = %s AND (role = 'user' OR reply_to IS NOT NULL)"
+                " ORDER BY seq DESC LIMIT %s", (conversation_id, max(0, st.llm.history_messages)))]
+            history.reverse()
     llm = st.llm
     trace.info["model"] = llm.model_label
     try:
@@ -265,42 +270,47 @@ def ask(conversation_id: str, request: Request, payload=Body(None), conn: sqlite
             result = llm.answer(recipe, history, text)
     except LLMUnavailable as exc:
         trace.info["error_code"] = f"LLM_UNAVAILABLE:{exc.code}"
-        st.activity.record(conn, trace, "question", user.user_id, status="error")
+        with pool.connection() as conn:
+            st.activity.record(conn, trace, "question", user.user_id, status="error")
         raise llm_unavailable()
     sources = ([{"recipe_id": recipe["recipe_id"], "url": recipe["url"], "step_numbers": result.step_numbers}]
                if result.status == "answered" else [])
     t = now()
-    with trace.stage("Сохранение вопроса и ответа"):
-        with Tx(conn):
-            alive = conn.execute("SELECT 1 FROM conversations v JOIN chats c ON c.chat_id = v.chat_id "
-                                 "WHERE v.conversation_id = ? AND c.user_id = ?",
-                                 (conversation_id, user.user_id)).fetchone()
-            if not alive:  # чат удалён во время ответа модели — не создаём его заново
-                raise not_found("Диалог не найден или недоступен.")
-            again = _existing_answer(conn, chat_id, conversation_id, message_id)
-            if again:
-                return ok(request, _answer_payload(chat_id, message_id, again))
-            conn.execute("INSERT INTO messages(message_id, chat_id, conversation_id, role, text, recipe_id, created_at)"
-                         " VALUES (?,?,?,?,?,?,?)",
-                         (message_id, chat_id, conversation_id, "user", text, recipe["recipe_id"], t))
-            conn.execute("INSERT INTO messages(message_id, chat_id, conversation_id, role, text, recipe_id,"
-                         " sources_json, status, reply_to, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                         (new_id(), chat_id, conversation_id, "assistant", result.answer, recipe["recipe_id"],
-                          dumps(sources), result.status, message_id, now()))
-            conn.execute("UPDATE chats SET updated_at = ? WHERE chat_id = ?", (t, chat_id))
-    st.activity.record(conn, trace, "question", user.user_id)
+    with pool.connection() as conn:
+        with trace.stage("Сохранение вопроса и ответа"):
+            with conn.transaction():
+                require_user(request, conn)
+                alive = conn.execute("SELECT c.active_conversation_id FROM conversations v JOIN chats c ON c.chat_id = v.chat_id "
+                                     "WHERE v.conversation_id = %s AND c.user_id = %s FOR UPDATE OF c",
+                                     (conversation_id, user.user_id)).fetchone()
+                if not alive:  # чат удалён во время ответа модели — не создаём его заново
+                    raise not_found("Диалог не найден или недоступен.")
+                again = _existing_answer(conn, chat_id, conversation_id, message_id)
+                if again:
+                    return ok(request, _answer_payload(chat_id, message_id, again))
+                if alive["active_conversation_id"] != conversation_id:
+                    raise ApiError(409, "RECIPE_UNAVAILABLE", "Во время ответа выбран другой рецепт.")
+                conn.execute("INSERT INTO messages(message_id, chat_id, conversation_id, role, text, recipe_id, created_at)"
+                             " VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                             (message_id, chat_id, conversation_id, "user", text, recipe["recipe_id"], t))
+                conn.execute("INSERT INTO messages(message_id, chat_id, conversation_id, role, text, recipe_id,"
+                             " sources_json, status, reply_to, created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                             (new_id(), chat_id, conversation_id, "assistant", result.answer, recipe["recipe_id"],
+                              dumps(sources), result.status, message_id, now()))
+                conn.execute("UPDATE chats SET updated_at = %s WHERE chat_id = %s", (t, chat_id))
+        st.activity.record(conn, trace, "question", user.user_id)
     return ok(request, {"chat_id": chat_id, "message_id": message_id, "answer": result.answer,
                         "sources": sources, "status": result.status})
 
 
 # ------------------------------------------------------------------------------ история
 @router.get("/chats")
-def list_chats(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+def list_chats(request: Request, conn: Connection = Depends(get_conn)):
     user = require_user(request, conn)
     limit, offset = page_params(request)
-    total = conn.execute("SELECT COUNT(*) FROM chats WHERE user_id = ?", (user.user_id,)).fetchone()[0]
-    rows = conn.execute("SELECT chat_id, title, created_at, updated_at FROM chats WHERE user_id = ? "
-                        "ORDER BY updated_at DESC, created_at DESC LIMIT ? OFFSET ?",
+    total = conn.execute("SELECT COUNT(*) AS total FROM chats WHERE user_id = %s", (user.user_id,)).fetchone()["total"]
+    rows = conn.execute("SELECT chat_id, title, created_at, updated_at FROM chats WHERE user_id = %s "
+                        "ORDER BY updated_at DESC, created_at DESC LIMIT %s OFFSET %s",
                         (user.user_id, limit, offset)).fetchall()
     return ok(request, {"items": [dict(r) for r in rows], "total": total})
 
@@ -317,16 +327,16 @@ def _message(r) -> dict:
 
 
 @router.get("/chats/{chat_id}")
-def get_chat(chat_id: str, request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+def get_chat(chat_id: str, request: Request, conn: Connection = Depends(get_conn)):
     user = require_user(request, conn)
-    chat = conn.execute("SELECT * FROM chats WHERE chat_id = ? AND user_id = ?", (chat_id, user.user_id)).fetchone()
+    chat = conn.execute("SELECT * FROM chats WHERE chat_id = %s AND user_id = %s", (chat_id, user.user_id)).fetchone()
     if not chat:
         raise not_found()
-    sel = conn.execute("SELECT * FROM selections WHERE chat_id = ?", (chat_id,)).fetchone()
-    messages = [_message(r) for r in conn.execute("SELECT * FROM messages WHERE chat_id = ? ORDER BY seq", (chat_id,))]
+    sel = conn.execute("SELECT * FROM selections WHERE chat_id = %s", (chat_id,)).fetchone()
+    messages = [_message(r) for r in conn.execute("SELECT * FROM messages WHERE chat_id = %s ORDER BY seq", (chat_id,))]
     selected, resume = None, "ready"
     if chat["active_conversation_id"]:
-        conv = conn.execute("SELECT recipe_json FROM conversations WHERE conversation_id = ?",
+        conv = conn.execute("SELECT recipe_json FROM conversations WHERE conversation_id = %s",
                             (chat["active_conversation_id"],)).fetchone()
         if conv:
             selected = json.loads(conv["recipe_json"])
@@ -342,11 +352,11 @@ def get_chat(chat_id: str, request: Request, conn: sqlite3.Connection = Depends(
 
 
 @router.delete("/chats/{chat_id}", status_code=204)
-def delete_chat(chat_id: str, request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+def delete_chat(chat_id: str, request: Request, conn: Connection = Depends(get_conn)):
     user = require_user(request, conn)
     trace = Trace(rid(request))
-    with Tx(conn):
-        cur = conn.execute("DELETE FROM chats WHERE chat_id = ? AND user_id = ?", (chat_id, user.user_id))
+    with conn.transaction():
+        cur = conn.execute("DELETE FROM chats WHERE chat_id = %s AND user_id = %s", (chat_id, user.user_id))
         if cur.rowcount == 0:
             raise not_found()
     trace.skip("LLM")

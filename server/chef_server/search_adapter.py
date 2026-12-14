@@ -14,18 +14,18 @@ import threading
 import time
 from pathlib import Path
 
-from .db import init_db
+from .db import DEFAULT_DATABASE_URL, init_db
 from .errors import ApiError, search_unavailable, validation
 
 log = logging.getLogger("chef.search")
 
 
 class SearchService:
-    def __init__(self, search_dir: Path, corpus_path: Path | None, mode: str, db_path: Path | None = None):
+    def __init__(self, search_dir: Path, corpus_path: Path | None, mode: str, database_url: str = DEFAULT_DATABASE_URL):
         self.search_dir = Path(search_dir)
         self.requested_corpus = corpus_path
         self.requested_mode = mode
-        self.db_path = db_path
+        self.database_url = database_url
         self._searcher = None
         self.catalog = None
         self._error: str | None = None
@@ -51,11 +51,11 @@ class SearchService:
         """Подключить уже созданный RecipeSearcher (тесты)."""
         self._import_path()
         from .catalog import RecipeCatalog
-        init_db(self.db_path)
+        init_db(self.database_url)
         with self._lock:
             self._searcher = searcher
             self.corpus_path = Path(corpus_name + ".jsonl")
-            self.catalog = RecipeCatalog(searcher, self.db_path, corpus_name, steps_store)
+            self.catalog = RecipeCatalog(searcher, self.database_url, corpus_name, steps_store)
             self.catalog._key_index()
 
     def load(self) -> None:
@@ -71,8 +71,8 @@ class SearchService:
                 self.corpus_path = self._pick_corpus()
                 t = time.perf_counter()
                 searcher = RecipeSearcher.load(self.requested_mode, self.corpus_path)
-                init_db(self.db_path)
-                catalog = RecipeCatalog(searcher, self.db_path, self.corpus_path.stem, StepsStore())
+                init_db(self.database_url)
+                catalog = RecipeCatalog(searcher, self.database_url, self.corpus_path.stem, StepsStore())
                 catalog._key_index()  # ключи дубликатов заранее, чтобы первая операция админа была быстрой
                 self._searcher, self.catalog, self._error = searcher, catalog, None
                 log.info("Поиск готов: корпус %s, режим %s, %d рецептов, ревизия каталога %d, %.1f с",

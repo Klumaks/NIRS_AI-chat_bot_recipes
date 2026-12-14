@@ -14,18 +14,17 @@ SEARCH = Path(__file__).resolve().parents[2] / "search"
 SAMPLE = SEARCH / "data" / "sample_corpus.jsonl"
 
 
-@pytest.fixture(scope="module")
-def real_search(tmp_path_factory):
+@pytest.fixture
+def real_search(settings):
     if not SAMPLE.exists():
         pytest.skip("нет search/data/sample_corpus.jsonl")
-    svc = SearchService(SEARCH, SAMPLE, "lemma", tmp_path_factory.mktemp("rs") / "real.sqlite3")
+    svc = SearchService(SEARCH, SAMPLE, "lemma", settings.database_url)
     svc.load()
     assert svc.ready, svc.status
     return svc
 
 
 def test_real_bm25_selection_filters_and_incomplete(settings, real_search):
-    settings.db_path = real_search.db_path
     with TestClient(create_app(settings, search=real_search), base_url="http://localhost:8000") as c:
         c.post("/api/v1/auth/register", json={"email": "r@test.ru", "password": "Password123"}, headers=ORIGIN)
         c.post("/api/v1/auth/login", json={"email": "r@test.ru", "password": "Password123"}, headers=ORIGIN)
@@ -51,11 +50,11 @@ def test_real_bm25_selection_filters_and_incomplete(settings, real_search):
             assert r.status_code == 409 and r.json()["error"]["code"] == "RECIPE_INCOMPLETE"
             assert r.json()["error"]["source_url"].startswith("https://www.povarenok.ru/")
         health = c.get("/api/v1/health").json()
+        assert health["database"] == {"engine": "postgresql", "ready": True}
         assert health["search"]["ready"] and health["search"]["mode"] in {"lemma", "stem"}
 
 
 def test_spa_fallback_and_api_not_swallowed(settings, tmp_path, real_search):
-    settings.db_path = real_search.db_path
     dist = tmp_path / "dist"
     (dist / "assets").mkdir(parents=True)
     (dist / "index.html").write_text("<html>chef</html>", encoding="utf-8")
@@ -73,10 +72,9 @@ def test_admin_recipe_on_real_bm25(settings, real_search):
     """Админ добавляет рецепт в каталог с настоящим BM25 по выборке: он сразу находится и открывается."""
     import time
     from conftest import Api
-    settings.db_path = real_search.db_path
     from chef_server.db import connect
     from chef_server.routes_auth import create_account
-    conn = connect(settings.db_path)
+    conn = connect(settings.database_url)
     create_account(conn, "real-admin@test.ru", "Password123", "admin")
     conn.close()
     api = Api(create_app(settings, search=real_search))

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import sqlite3
+from psycopg import Connection
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Body, Depends, Request
@@ -18,17 +18,17 @@ router = APIRouter()
 
 
 @router.get("/admin/users")
-def list_users(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+def list_users(request: Request, conn: Connection = Depends(get_conn)):
     require_admin(request, conn)
     limit, offset = page_params(request)
-    total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    total = conn.execute("SELECT COUNT(*) AS total FROM users").fetchone()["total"]
     rows = conn.execute("SELECT user_id, email, role, created_at FROM users "
-                        "ORDER BY created_at, email LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+                        "ORDER BY created_at, email LIMIT %s OFFSET %s", (limit, offset)).fetchall()
     return ok(request, {"items": [public_user(r) for r in rows], "total": total})
 
 
 @router.post("/admin/users", status_code=201)
-def create_user(request: Request, payload=Body(None), conn: sqlite3.Connection = Depends(get_conn)):
+def create_user(request: Request, payload=Body(None), conn: Connection = Depends(get_conn)):
     admin = require_admin(request, conn)
     body = as_object(payload)
     role = body.get("role")
@@ -61,7 +61,7 @@ def _bound(value: str | None, end: bool) -> str | None:
 
 
 @router.get("/admin/activity")
-def activity(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+def activity(request: Request, conn: Connection = Depends(get_conn)):
     require_admin(request, conn)
     p = request.query_params
     days = request.app.state.settings.activity_retention_days
@@ -69,14 +69,14 @@ def activity(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
     end = _bound(p.get("to"), True) or iso(utcnow())
     if start > end:
         raise validation("Проверьте период.")
-    where, args = "occurred_at >= ? AND occurred_at <= ?", [start, end]
+    where, args = "occurred_at >= %s AND occurred_at <= %s", [start, end]
     if p.get("user_id"):
-        where += " AND user_id = ?"
+        where += " AND user_id = %s"
         args.append(p.get("user_id"))
     limit, offset = page_params(request)
-    total = conn.execute(f"SELECT COUNT(*) FROM events WHERE {where}", args).fetchone()[0]
+    total = conn.execute(f"SELECT COUNT(*) AS total FROM events WHERE {where}", args).fetchone()["total"]
     rows = conn.execute(f"SELECT * FROM events WHERE {where} ORDER BY occurred_at DESC, id DESC "
-                        "LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
+                        "LIMIT %s OFFSET %s", [*args, limit, offset]).fetchall()
     items = []
     for r in rows:
         item = {k: r[k] for k in ("occurred_at", "user_id", "event_type", "status", "duration_ms", "request_id")}
@@ -91,9 +91,9 @@ def activity(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
 
 
 @router.get("/admin/requests/{request_id}")
-def diagnostic(request_id: str, request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+def diagnostic(request_id: str, request: Request, conn: Connection = Depends(get_conn)):
     require_admin(request, conn)
-    row = conn.execute("SELECT data_json FROM diagnostics WHERE request_id = ?", (request_id,)).fetchone()
+    row = conn.execute("SELECT data_json FROM diagnostics WHERE request_id = %s", (request_id,)).fetchone()
     if not row:
         raise not_found("Диагностика не найдена.")
     data = json.loads(row["data_json"])
