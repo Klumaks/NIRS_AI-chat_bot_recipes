@@ -42,7 +42,7 @@ export function RagRecipeForm({ initial, onSave, onCancel, disabled, saving, err
             <label>Источник (HTTP/HTTPS)<input name="url" type="url" defaultValue={initial?.url} required /></label>
             <div>
               <h3>Ингредиенты</h3>
-              <p className="muted small">Минимум два. Количество можно не указывать.</p>
+              <p className="muted small">Минимум два разных продукта. Количество можно не указывать.</p>
               {ingredients.map((ingredient, index) => (
                 <div className="rag-ingredient" key={index}>
                   <label>Продукт {index + 1}<input required value={ingredient.name} onChange={(e) => setIngredients((items) => items.map((item, i) => i === index ? { ...item, name: e.target.value } : item))} /></label>
@@ -57,9 +57,9 @@ export function RagRecipeForm({ initial, onSave, onCancel, disabled, saving, err
               <div className="rag-fields">
                 <label>Описание<textarea name="description" defaultValue={initial?.description ?? ""} rows={2} /></label>
                 <label>Шаги (каждый с новой строки)<textarea name="steps" defaultValue={initial?.steps.join("\n")} rows={4} /></label>
-                <p className="muted small">КБЖУ на 100 г. Пустое поле означает «нет данных».</p>
-                <div className="rag-nutrition">{nutritionFields.map(([key, label]) => <label key={key}>{label}<input name={key} defaultValue={initial?.nutrition_per_100g[key] ?? ""} type="number" min="0" step="any" /></label>)}</div>
-                <label>Общее время, мин<input name="time" defaultValue={initial?.total_time_minutes ?? ""} type="number" min="1" step="1" /></label>
+                <p className="muted small">На 100 г допускается до 900 ккал и до 100 г каждого нутриента. Время — до 30 суток. Неизвестные значения оставьте пустыми.</p>
+                <div className="rag-nutrition">{nutritionFields.map(([key, label]) => <label key={key}>{label}<input name={key} defaultValue={initial?.nutrition_per_100g[key] ?? ""} type="number" min="0" max={key === "kcal" ? 900 : 100} step="any" /></label>)}</div>
+                <label>Общее время, мин<input name="time" defaultValue={initial?.total_time_minutes ?? ""} type="number" min="1" max="43200" step="1" /></label>
               </div>
             </details>
             <button className="button primary" type="submit">{saving ? "Сохраняем…" : initial ? "Сохранить изменения" : "Добавить рецепт"}</button>

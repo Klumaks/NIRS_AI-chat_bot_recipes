@@ -1,15 +1,7 @@
-"""Проверка рецептов из админки и JSONL (ADM-04, SC-13).
-
-Правила — из контракта Максима (spec/tech/contracts.md, frontend/src/lib/rag.ts): название,
-минимум два ингредиента, HTTP/HTTPS-источник обязательны; описание, шаги, КБЖУ на 100 г
-(конечные неотрицательные числа) и время (положительное целое) — нет; неизвестное — null/[];
-строки обрезаются по краям. Правила качества данных корпуса сервер не добавляет (это зона
-корпуса). Сверх контракта — только ограничения размеров полей для защиты сервера.
-"""
+"""Проверка формы и JSONL до записи и индексации (ADM-04, SC-13)."""
 from __future__ import annotations
 
 import json
-import math
 import re
 from urllib.parse import urlparse
 
@@ -47,12 +39,11 @@ def _text(value, path: str, errors: _Errors, limit: int, required: bool):
     return value
 
 
-def _number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
-
 def parse_recipe(obj) -> tuple[dict | None, list[str]]:
     """Возвращает (нормализованный рецепт без id, []) или (None, [ошибки «поле: сообщение»])."""
+    from rag.corpus import (MAX_TIME_MINUTES, NUTRITION_LIMITS, clean_ingredients,
+                            clean_text, valid_minutes, valid_nutrient)
+
     errors = _Errors()
     if not isinstance(obj, dict):
         return None, ["Ожидается JSON-объект рецепта"]
@@ -88,6 +79,10 @@ def parse_recipe(obj) -> tuple[dict | None, list[str]]:
             if name:
                 ingredients.append({"name": name, "amount": amount})
 
+    cleaned = clean_ingredients((i["name"], i["amount"]) for i in ingredients)
+    if len(cleaned) != len(ingredients):
+        errors.add("ingredients", "После очистки есть повторяющиеся ингредиенты. Объедините их и проверьте количества.")
+
     description = _text(obj.get("description"), "description", errors, LIMITS["description"], False)
 
     steps = []
@@ -113,15 +108,15 @@ def parse_recipe(obj) -> tuple[dict | None, list[str]]:
                 v = raw_n.get(key)
                 if v is None:
                     continue
-                if not _number(v) or v < 0:
-                    errors.add(f"nutrition_per_100g.{key}", "Нужно конечное неотрицательное число или null")
+                if not valid_nutrient(key, v):
+                    errors.add(f"nutrition_per_100g.{key}", f"Введите число от 0 до {NUTRITION_LIMITS[key]} или оставьте поле пустым")
                 else:
                     nutrition[key] = float(v) if isinstance(v, float) else v
 
     time_ = obj.get("total_time_minutes")
     if time_ is not None:
-        if not _number(time_) or time_ != int(time_) or time_ <= 0:
-            errors.add("total_time_minutes", "Нужно положительное целое число минут или null")
+        if not valid_minutes(time_):
+            errors.add("total_time_minutes", f"Введите целое число минут от 1 до {MAX_TIME_MINUTES} или оставьте поле пустым")
             time_ = None
         else:
             time_ = int(time_)
@@ -134,7 +129,7 @@ def parse_recipe(obj) -> tuple[dict | None, list[str]]:
     if errors:
         return None, list(errors)
     return {
-        "title": title, "description": description, "ingredients": ingredients, "url": url,
+        "title": clean_text(title), "description": description, "ingredients": cleaned, "url": url,
         "source": "admin", "categories": [], "tags": [], "total_time_minutes": time_, "portions": None,
         "nutrition_per_100g": nutrition, "has_steps": bool(steps), "steps": steps,
     }, []

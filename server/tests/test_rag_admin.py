@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import subprocess
 import sys
@@ -63,6 +64,38 @@ def test_promote_sample_preserves_colliding_recipe(settings):
     assert loaded.stale_rows == 0 and loaded.next_id == 10
     assert loaded.full(3, loaded.revision)["title"] == RECIPES[2]["title"]
     assert loaded.full(9, loaded.revision)["steps"] == NEW["steps"]
+
+
+def test_normalized_add_edit_and_import(client_factory, make_admin, app):
+    api = _admin(client_factory, make_admin)
+    cat = app.state.search.cat
+    base = "/admin/rag/recipes"
+    recipe = dict(NEW, title="Омлет", ingredients=[{"name": "Яйцо куриное"}, {"name": "Молоко"}],
+                  nutrition_per_100g={"kcal": None, "fat_g": 0}, total_time_minutes=None)
+    added = api.post(base, recipe)
+    assert added.status_code == 201
+    rid = added.json()["recipe_id"]
+    assert rid in cat.search_ids("яйцо")[0] and rid not in cat.search_ids("курица")[0]
+    assert cat.full(rid, cat.revision)["ingredients"][0]["name"] == "Яйцо"
+    duplicate = dict(recipe, ingredients=[{"name": "Яйцо"}, {"name": "Молоко"}])
+    assert api.post(base, duplicate).status_code == 409
+    version = cat.version
+    update = dict(recipe, title="Омлет с сыром", expected_version=version)
+    invalid = _put(api, rid, dict(update, total_time_minutes=43201))
+    assert invalid.status_code == 400 and "43200" in invalid.json()["error"]["message"]
+    assert cat.version == version
+    assert _put(api, rid, update).status_code == 200
+    assert cat.full(rid, cat.revision)["ingredients"][0]["name"] == "Яйцо"
+    version = cat.version
+    text = json.dumps(recipe)
+    bad = {"text": text + "\n" + json.dumps(dict(NEW, nutrition_per_100g={"kcal": 901}))}
+    report = api.post("/admin/rag/import/validate", bad).json()
+    assert report["errors"][0]["line"] == 2 and "900" in report["errors"][0]["message"]
+    assert api.post("/admin/rag/import", bad).status_code == 400
+    assert cat.version == version
+    assert api.post("/admin/rag/import", {"text": text}).status_code == 201
+    assert cat.full(rid + 1, cat.revision)["ingredients"][0]["name"] == "Яйцо"
+    assert rid + 1 not in cat.search_ids("курица")[0]
 
 
 def test_roles_before_body(client_factory):
@@ -330,9 +363,10 @@ def test_stale_overlay_blocks_writes_and_cli_export(client_factory, make_admin, 
     assert r.status_code == 409 and r.json()["error"]["code"] == "CATALOG_STALE"
     api2.close()
 
-    env = {"CHEF_DATABASE_URL": str(settings.database_url), "PATH": "/usr/bin:/bin"}
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "PYTHONPATH") if k in os.environ}
+    env.update(CHEF_DATABASE_URL=str(settings.database_url), PYTHONUTF8="1")
     status = subprocess.run([sys.executable, "-m", "chef_server", "rag-status"], cwd=SERVER, env=env,
-                            capture_output=True, text=True, check=True).stdout
+                            capture_output=True, encoding="utf-8", check=True).stdout
     key = status.split("\t")[0]
     assert key.startswith(VERSION + "|test_corpus|8")
     out = tmp_path / "admin.jsonl"

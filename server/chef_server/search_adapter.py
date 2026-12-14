@@ -23,6 +23,7 @@ log = logging.getLogger("chef.search")
 class SearchService:
     def __init__(self, search_dir: Path, corpus_path: Path | None, mode: str, database_url: str = DEFAULT_DATABASE_URL):
         self.search_dir = Path(search_dir)
+        self._import_path()  # Правила валидации доступны и при отложенной загрузке индекса.
         self.requested_corpus = corpus_path
         self.requested_mode = mode
         self.database_url = database_url
@@ -49,7 +50,6 @@ class SearchService:
 
     def use_searcher(self, searcher, corpus_name: str = "test_corpus", steps_store=None) -> None:
         """Подключить уже созданный RecipeSearcher (тесты)."""
-        self._import_path()
         from .catalog import RecipeCatalog
         init_db(self.database_url)
         with self._lock:
@@ -63,7 +63,6 @@ class SearchService:
             if self.catalog is not None:
                 return
             try:
-                self._import_path()
                 from rag.corpus import StepsStore
                 from rag.search import RecipeSearcher  # модуль Александры
 
