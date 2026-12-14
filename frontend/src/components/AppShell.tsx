@@ -15,6 +15,8 @@ import {
 import { Brand, Sage } from "./Brand";
 import { Modal, ErrorBox } from "./UI";
 import { useAuth } from "../auth/Auth";
+import { Avatar } from "./Avatar";
+import { ThemeToggle } from "./ThemeToggle";
 import { authApi, chatApi } from "../api/services";
 import { queryClient } from "../lib/query";
 import type { ChatSummary } from "../api/types";
@@ -50,10 +52,7 @@ export function AppShell() {
   async function logout() {
     try {
       await authApi.logout();
-      await queryClient.cancelQueries();
-      queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== "auth" });
-      queryClient.setQueryData(["auth"], null);
-      void navigate("/login", { replace: true });
+      window.location.replace("/login");
     } catch (e) {
       setLogoutError(e);
     }
@@ -73,11 +72,17 @@ export function AppShell() {
           <Brand />
         </Link>
         <span className="header-note">Вдохновение для вашей кухни</span>
-        <span className="account-email">{user!.email}</span>
-        <button className="text-button" onClick={() => void logout()}>
-          <LogOut size={17} />
-          <span>Выйти</span>
-        </button>
+        <div className="header-account">
+          <ThemeToggle />
+          <NavLink to="/profile" className="account-link" aria-label="Мой профиль" onClick={close}>
+            <Avatar name={user!.display_name || user!.email} image={user!.avatar_jpeg_base64} />
+            <span className="account-name">{user!.display_name || user!.email}</span>
+          </NavLink>
+          <button className="text-button header-logout" aria-label="Выйти" onClick={() => void logout()}>
+            <LogOut size={17} />
+            <span>Выйти</span>
+          </button>
+        </div>
       </header>
       {open && (
         <button

@@ -4,6 +4,17 @@ export interface User {
   email: string;
   role: Role;
   created_at?: string;
+  display_name?: string | null;
+  avatar_jpeg_base64?: string | null;
+}
+export interface ProfilePatch {
+  display_name?: string | null;
+  avatar_jpeg_base64?: string | null;
+}
+export interface CredentialsPatch {
+  current_password: string;
+  email?: string;
+  new_password?: string;
 }
 export type NutritionKey = "kcal" | "protein_g" | "fat_g" | "carbs_g";
 export type Nutrition = Record<NutritionKey, number | null>;

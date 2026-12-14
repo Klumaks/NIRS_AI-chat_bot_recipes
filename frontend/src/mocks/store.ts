@@ -12,6 +12,7 @@ export interface MockState {
   events: Activity[];
   diagnostics: Record<string, Diagnostic>;
   mode: DemoMode;
+  credentialFailures?: Record<string, number[]>;
   rag: { recipes: SelectedRecipe[]; revision: number; next_id: number };
 }
 export const corpusVersion = (s: MockState) => `demo-corpus-v${s.rag.revision}`;
@@ -107,6 +108,11 @@ export const publicUser = ({
   role,
   created_at,
 }: StoredUser): User => ({ user_id, email, role, created_at });
+export const selfUser = (user: StoredUser): User => ({
+  ...publicUser(user),
+  display_name: user.display_name ?? null,
+  avatar_jpeg_base64: user.avatar_jpeg_base64 ?? null,
+});
 export function seedChat(id: string): Chat {
   const time = now();
   const all = candidates("Курица, рис и лук");
@@ -235,9 +241,10 @@ export async function initializeDemo(reset = false): Promise<DemoAccess[]> {
       },
     ];
   } else {
-    state.users = state.users
-      .filter((u) => !users.some((n) => n.user_id === u.user_id))
-      .concat(users);
+    for (const seed of users) {
+      if (!state.users.some((user) => user.user_id === seed.user_id || user.email === seed.email))
+        state.users.push(seed);
+    }
     state.mode = "normal";
   }
   migrateState(state);

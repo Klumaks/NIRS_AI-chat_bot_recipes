@@ -4,6 +4,7 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { ArrowRight } from "lucide-react";
 import { Brand, Sage } from "../components/Brand";
+import { ThemeToggle } from "../components/ThemeToggle";
 import { ErrorBox } from "../components/UI";
 import { authApi } from "../api/services";
 import { credentialsSchema, registrationSchema } from "../lib/forms";
@@ -13,13 +14,17 @@ export function AuthPage({ register = false }: { register?: boolean }) {
   const a = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
+  const from = location.state?.from;
+  const destination = typeof from === "string" && from.startsWith("/") && !from.startsWith("//")
+    ? from
+    : "/chat";
   const [error, setError] = useState<unknown>(null);
   const [success, setSuccess] = useState(false);
   const form = useForm<Fields>({
     resolver: zodResolver(register ? registrationSchema : credentialsSchema),
     defaultValues: { email: "", password: "", confirmation: "" },
   });
-  if (a.user) return <Navigate to="/chat" replace />;
+  if (a.user) return <Navigate to={destination} replace />;
   async function submit(v: Fields) {
     setError(null);
     try {
@@ -30,15 +35,7 @@ export function AuthPage({ register = false }: { register?: boolean }) {
       } else {
         const u = await authApi.login(v.email, v.password);
         await setSignedIn(u);
-        const from = location.state?.from;
-        void navigate(
-          typeof from === "string" &&
-            from.startsWith("/") &&
-            !from.startsWith("//")
-            ? from
-            : "/chat",
-          { replace: true },
-        );
+        void navigate(destination, { replace: true });
       }
     } catch (e) {
       setError(e);
@@ -66,6 +63,7 @@ export function AuthPage({ register = false }: { register?: boolean }) {
         <small>ИИ-шеф — помощник на вашей кухне</small>
       </aside>
       <section className="auth-form-area">
+        <div className="auth-theme"><ThemeToggle /></div>
         <div className="auth-form-wrap">
           <Brand />
           <h2>{register ? "Давайте знакомиться" : "С возвращением"}</h2>
@@ -74,6 +72,9 @@ export function AuthPage({ register = false }: { register?: boolean }) {
               ? "Создайте аккаунт, чтобы начать готовить."
               : "Войдите, чтобы найти идею для ужина."}
           </p>
+          {!register && new URLSearchParams(location.search).get("credentials") === "updated" && (
+            <p className="profile-notice" role="status">Данные обновлены. Войдите с новым email или паролем.</p>
+          )}
           {success ? (
             <div className="success-box" role="status">
               <h3>Аккаунт создан</h3>

@@ -42,6 +42,13 @@ export async function setSignedIn(user: User) {
   queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== "auth" });
   queryClient.setQueryData(["auth"], user);
 }
+export async function updateSignedIn(user: User) {
+  await queryClient.cancelQueries({ queryKey: ["auth"] });
+  queryClient.setQueryData<User | null>(["auth"], (current) =>
+    current?.user_id === user.user_id ? user : current,
+  );
+}
+
 export function Protected({
   children,
   admin = false,

@@ -56,6 +56,52 @@ describe("HTTP mock contract, not component fixture injection", () => {
     expect(r.status).toBe(401);
     expect((await r.json()).error.code).toBe("INVALID_CREDENTIALS");
   });
+  it("keeps self-profile changes scoped to the current account and supports older records", async () => {
+    expect((await req("/auth/me", "PATCH", { display_name: "Name" }, "chef_session=unknown")).status).toBe(401);
+    const cookie = await login();
+    const adminCookie = await login("admin");
+    expect((await req("/auth/me", "PATCH", { role: "admin" }, cookie)).status).toBe(400);
+    expect((await req("/auth/me", "PATCH", { avatar_jpeg_base64: "bm90IGEtanBlZw==" }, cookie)).status).toBe(400);
+    const changed = await req("/auth/me", "PATCH", { display_name: "  Саша  " }, cookie);
+    expect(changed.status).toBe(200);
+    expect(await changed.json()).toMatchObject({ role: "user", display_name: "Саша", avatar_jpeg_base64: null });
+    expect(await (await req("/auth/me", "GET", undefined, adminCookie)).json()).toMatchObject({ display_name: null });
+    await req("/auth/me", "PATCH", { display_name: null, avatar_jpeg_base64: null }, cookie);
+    expect(await (await req("/auth/me", "GET", undefined, cookie)).json()).toMatchObject({ display_name: null });
+  });
+
+  it("validates credential changes and revokes every session for that account", async () => {
+    const first = await login();
+    const second = await login();
+    const admin = await login("admin");
+    const path = "/auth/me/credentials";
+    expect((await req(path, "PATCH", { current_password: access[0].password }, first)).status).toBe(400);
+    const incorrect = await req(path, "PATCH", { current_password: "wrong", email: "new@example.test" }, first);
+    expect(incorrect.status).toBe(403);
+    expect((await incorrect.json()).error.code).toBe("INVALID_CURRENT_PASSWORD");
+    const duplicate = await req(path, "PATCH", { current_password: access[0].password, email: access[1].email.toUpperCase() }, first);
+    expect(duplicate.status).toBe(409);
+    expect((await req(path, "PATCH", {
+      current_password: access[0].password, email: " NEW@example.test ", new_password: "Changed123!",
+    }, first)).status).toBe(204);
+    for (const cookie of [first, second]) expect((await req("/auth/me", "GET", undefined, cookie)).status).toBe(401);
+    expect((await req("/auth/me", "GET", undefined, admin)).status).toBe(200);
+    await initializeDemo();
+    expect((await req("/auth/login", "POST", { email: access[0].email, password: access[0].password })).status).toBe(401);
+    const changed = await req("/auth/login", "POST", { email: "new@example.test", password: "Changed123!" });
+    expect(changed.status).toBe(200);
+    expect(await changed.json()).toMatchObject({ user_id: "demo-user", email: "new@example.test", role: "user" });
+  });
+
+  it("limits repeated failures to verify the current password", async () => {
+    const cookie = await login();
+    const change = () => req("/auth/me/credentials", "PATCH", {
+      current_password: "wrong", new_password: "Changed123!",
+    }, cookie);
+    for (let attempt = 0; attempt < 5; attempt++) expect((await change()).status).toBe(403);
+    expect((await change()).status).toBe(429);
+  });
+
   it("public registration cannot grant admin; duplicate email is 409", async () => {
     const password = crypto.randomUUID();
     const body = { email: "new@example.test", password };

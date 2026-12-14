@@ -2,6 +2,8 @@ import type { RagRecipeInput } from "../lib/rag";
 import { post, request } from "./client";
 import type {
   User,
+  ProfilePatch,
+  CredentialsPatch,
   Role,
   Chat,
   ChatSummary,
@@ -23,6 +25,10 @@ export const authApi = {
   register: (email: string, password: string) =>
     post<User>("/auth/register", { email, password }),
   logout: () => post<void>("/auth/logout", {}),
+  updateProfile: (profile: ProfilePatch) =>
+    request<User>("/auth/me", { method: "PATCH", body: JSON.stringify(profile) }),
+  updateCredentials: (credentials: CredentialsPatch) =>
+    request<void>("/auth/me/credentials", { method: "PATCH", body: JSON.stringify(credentials) }),
 };
 export const chatApi = {
   list: (signal?: AbortSignal) =>
