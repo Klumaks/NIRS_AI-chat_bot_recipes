@@ -1,7 +1,7 @@
 """Каталог рецептов сервера: базовый корпус Александры + изменения администратора (ADM-04, SC-13).
 
 Действующий каталог = записи корпуса search/data (файлы не меняются) + журнал изменений
-администратора в SQLite (rag_changes). Каждая успешная операция создаёт новую ревизию R;
+администратора в PostgreSQL (rag_changes). Каждая успешная операция создаёт новую ревизию R;
 версия каталога — «<версия корпуса>+admin.R» (без изменений — просто версия корпуса).
 
 Связь с поиском — только через публичный интерфейс модуля Александры: после изменения сервер
@@ -18,14 +18,14 @@ from __future__ import annotations
 import bisect
 import json
 import logging
-import sqlite3
+from psycopg import Connection
 import threading
 import zlib
 from array import array
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-from .db import Tx, connect, dumps, now
+from .db import connect, dumps, now
 from .errors import ApiError
 from .rag_input import recipe_key
 
@@ -90,7 +90,7 @@ def unpack_ids(blob: bytes | None) -> list[int]:
 
 
 class RecipeCatalog:
-    def __init__(self, searcher, db_path, corpus_name: str, steps_store=None):
+    def __init__(self, searcher, database_url, corpus_name: str, steps_store=None):
         from rag.search import RecipeSearcher, matches_filters  # модуль поиска Александры
 
         self._Searcher = RecipeSearcher
@@ -98,7 +98,7 @@ class RecipeCatalog:
         self.base = searcher            # индекс чистого корпуса, как его загрузил модуль поиска
         self.s = searcher               # действующий индекс (после изменений администратора)
         self.norm = searcher.normalizer
-        self.db_path = db_path
+        self.database_url = database_url
         self.steps_store = steps_store
         self.base_version: str = (searcher.meta or {}).get("corpus_version") or "unknown-corpus"
         self.built_at: str = (searcher.meta or {}).get("built_at") or ""
@@ -148,13 +148,13 @@ class RecipeCatalog:
 
     # ------------------------------------------------------------------ загрузка изменений
     def _replay(self) -> None:
-        conn = connect(self.db_path)
+        conn = connect(self.database_url)
         try:
-            state = conn.execute("SELECT revision, next_id FROM rag_state WHERE base_key = ?", (self.base_key,)).fetchone()
+            state = conn.execute("SELECT revision, next_id FROM rag_state WHERE base_key = %s", (self.base_key,)).fetchone()
             rows = conn.execute("SELECT revision, recipe_id, op, record_json, created_at FROM rag_changes "
-                                "WHERE base_key = ? ORDER BY revision, recipe_id", (self.base_key,)).fetchall()
-            self.stale_rows = conn.execute("SELECT COUNT(*) FROM rag_changes WHERE base_key <> ?",
-                                           (self.base_key,)).fetchone()[0]
+                                "WHERE base_key = %s ORDER BY revision, recipe_id", (self.base_key,)).fetchall()
+            self.stale_rows = conn.execute("SELECT COUNT(*) AS total FROM rag_changes WHERE base_key <> %s",
+                                           (self.base_key,)).fetchone()["total"]
         finally:
             conn.close()
         for r in rows:
@@ -276,7 +276,7 @@ class RecipeCatalog:
         return min(ids) if ids else None
 
     # ------------------------------------------------------------------ запись
-    def commit(self, conn: sqlite3.Connection, changes: list[Change], user_id: str, expected: dict[int, str],
+    def commit(self, conn: Connection, changes: list[Change], user_id: str, expected: dict[int, str],
                on_commit, trace=None) -> dict:
         """Атомарная операция каталога: проверка → сборка нового индекса → запись в БД → подмена.
 
@@ -322,15 +322,20 @@ class RecipeCatalog:
                                "Изменение не сохранено, повторите позже.")
             version = self.version_of(revision)
             with stage("Сохранение изменений в БД"):
-                with Tx(conn):
+                with conn.transaction():
+                    # Другой экземпляр мог изменить каталог во время сборки индекса.
+                    state = conn.execute(
+                        "INSERT INTO rag_state(base_key, revision, next_id) VALUES (%s,%s,%s) "
+                        "ON CONFLICT(base_key) DO UPDATE SET revision = excluded.revision, "
+                        "next_id = excluded.next_id WHERE rag_state.revision = %s",
+                        (self.base_key, revision, next_id, self.revision))
+                    if not state.rowcount:
+                        raise ApiError(409, "CATALOG_STALE", "Каталог изменился. Перезапустите сервер для обновления индекса.")
                     for ch in prepared:
                         conn.execute("INSERT INTO rag_changes(base_key, revision, recipe_id, op, record_json, user_id,"
-                                     " created_at) VALUES (?,?,?,?,?,?,?)",
+                                     " created_at) VALUES (%s,%s,%s,%s,%s,%s,%s)",
                                      (self.base_key, revision, ch.recipe_id, "delete" if ch.record is None else "upsert",
                                       None if ch.record is None else dumps(ch.record), user_id, at))
-                    conn.execute("INSERT INTO rag_state(base_key, revision, next_id) VALUES (?,?,?) "
-                                 "ON CONFLICT(base_key) DO UPDATE SET revision = excluded.revision, "
-                                 "next_id = excluded.next_id", (self.base_key, revision, next_id))
                     on_commit(conn, version, [c.recipe_id for c in prepared])
             with stage("Подмена индекса"):
                 keys = self._key_index()

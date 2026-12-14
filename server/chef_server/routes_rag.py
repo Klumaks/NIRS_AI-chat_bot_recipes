@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import json
-import sqlite3
+from psycopg import Connection
 
 from fastapi import APIRouter, Depends, Request
 
@@ -86,13 +86,13 @@ def _write(request: Request, conn, admin, event_type: str, changes: list[Change]
     # Полная диагностика с этапом применения к индексу и новой версией индекса
     trace.info["index_version"] = cat.index_version
     trace.skip("LLM")
-    conn.execute("UPDATE diagnostics SET data_json = ? WHERE request_id = ?",
+    conn.execute("UPDATE diagnostics SET data_json = %s WHERE request_id = %s",
                  (dumps(trace.diagnostic()), rid(request)))
     return result
 
 
 @router.get("/admin/rag")
-def list_rag(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+def list_rag(request: Request, conn: Connection = Depends(get_conn)):
     require_admin(request, conn)
     limit, offset = page_params(request)
     cat = request.app.state.search.cat
@@ -101,7 +101,7 @@ def list_rag(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
 
 
 @router.post("/admin/rag/recipes", status_code=201)
-def add_recipe(request: Request, raw: bytes = Depends(raw_body), conn: sqlite3.Connection = Depends(get_conn)):
+def add_recipe(request: Request, raw: bytes = Depends(raw_body), conn: Connection = Depends(get_conn)):
     admin = require_admin(request, conn)
     record = _recipe_or_400(request, _json(raw))
     result = _write(request, conn, admin, "rag_add", [Change(-1, record)], {}, 1)
@@ -110,7 +110,7 @@ def add_recipe(request: Request, raw: bytes = Depends(raw_body), conn: sqlite3.C
 
 @router.put("/admin/rag/recipes/{recipe_id}")
 def update_recipe(recipe_id: str, request: Request, raw: bytes = Depends(raw_body),
-                  conn: sqlite3.Connection = Depends(get_conn)):
+                  conn: Connection = Depends(get_conn)):
     admin = require_admin(request, conn)
     rid_ = _recipe_id(recipe_id)
     body = _json(raw)
@@ -125,7 +125,7 @@ def update_recipe(recipe_id: str, request: Request, raw: bytes = Depends(raw_bod
 
 @router.delete("/admin/rag/recipes/{recipe_id}")
 def delete_recipe(recipe_id: str, request: Request, raw: bytes = Depends(raw_body),
-                  conn: sqlite3.Connection = Depends(get_conn)):
+                  conn: Connection = Depends(get_conn)):
     admin = require_admin(request, conn)
     rid_ = _recipe_id(recipe_id)
     expected = _expected(_json(raw))
@@ -149,14 +149,14 @@ def _report(request: Request, text: str) -> tuple[dict, list[dict]]:
 
 
 @router.post("/admin/rag/import/validate")
-def validate_import(request: Request, raw: bytes = Depends(raw_body), conn: sqlite3.Connection = Depends(get_conn)):
+def validate_import(request: Request, raw: bytes = Depends(raw_body), conn: Connection = Depends(get_conn)):
     require_admin(request, conn)
     report, _records = _report(request, _text(_json(raw)))
     return ok(request, report)
 
 
 @router.post("/admin/rag/import", status_code=201)
-def import_recipes(request: Request, raw: bytes = Depends(raw_body), conn: sqlite3.Connection = Depends(get_conn)):
+def import_recipes(request: Request, raw: bytes = Depends(raw_body), conn: Connection = Depends(get_conn)):
     admin = require_admin(request, conn)
     report, records = _report(request, _text(_json(raw)))  # повторная проверка перед записью
     if report["errors"]:

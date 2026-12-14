@@ -10,6 +10,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .db import DEFAULT_DATABASE_URL
+
 SERVER_DIR = Path(__file__).resolve().parent.parent
 REPO_DIR = SERVER_DIR.parent
 
@@ -44,7 +46,7 @@ def _list(name: str, default: list[str]) -> list[str]:
 @dataclass
 class Settings:
     # Хранилище
-    db_path: Path = SERVER_DIR / "data" / "chef.sqlite3"
+    database_url: str = field(default=DEFAULT_DATABASE_URL, repr=False)
 
     # Сессии и защита
     session_cookie: str = "chef_session"
@@ -70,9 +72,12 @@ class Settings:
     llm_base_url: str = "http://127.0.0.1:11434/v1"
     llm_api_key: str = ""
     llm_model: str = ""
-    llm_timeout_s: int = 60
+    llm_timeout_s: float = 60
+    llm_warmup: bool = False
+    llm_max_tokens: int = 0
     llm_temperature: float = 0.2
     llm_json_mode: bool = True               # response_format=json_object, если провайдер умеет
+    llm_reasoning_effort: str = ""           # пусто — оставить режим рассуждения провайдеру
     llm_history_messages: int = 10           # сколько последних сообщений ветки передавать
     llm_context_chars: int = 12000           # бюджет промпта; старые сообщения отбрасываются первыми
 
@@ -85,8 +90,7 @@ class Settings:
         _load_dotenv(SERVER_DIR / ".env")
         s = cls()
         e = os.environ.get
-        if e("CHEF_DB_PATH"):
-            s.db_path = Path(e("CHEF_DB_PATH"))
+        s.database_url = e("CHEF_DATABASE_URL") or s.database_url
         s.session_ttl_hours = _int("CHEF_SESSION_TTL_HOURS", s.session_ttl_hours)
         s.session_idle_hours = _int("CHEF_SESSION_IDLE_HOURS", s.session_idle_hours)
         s.cookie_secure = _bool("CHEF_COOKIE_SECURE", s.cookie_secure)
@@ -104,9 +108,12 @@ class Settings:
         s.llm_base_url = e("CHEF_LLM_BASE_URL", s.llm_base_url).rstrip("/")
         s.llm_api_key = e("CHEF_LLM_API_KEY", s.llm_api_key)
         s.llm_model = e("CHEF_LLM_MODEL", s.llm_model)
-        s.llm_timeout_s = _int("CHEF_LLM_TIMEOUT_S", s.llm_timeout_s)
+        s.llm_timeout_s = float(e("CHEF_LLM_TIMEOUT_S") or s.llm_timeout_s)
+        s.llm_warmup = _bool("CHEF_LLM_WARMUP", s.llm_warmup)
+        s.llm_max_tokens = _int("CHEF_LLM_MAX_TOKENS", s.llm_max_tokens)
         s.llm_temperature = float(e("CHEF_LLM_TEMPERATURE", s.llm_temperature))
         s.llm_json_mode = _bool("CHEF_LLM_JSON_MODE", s.llm_json_mode)
+        s.llm_reasoning_effort = e("CHEF_LLM_REASONING_EFFORT", s.llm_reasoning_effort).strip()
         s.llm_history_messages = _int("CHEF_LLM_HISTORY_MESSAGES", s.llm_history_messages)
         s.llm_context_chars = _int("CHEF_LLM_CONTEXT_CHARS", s.llm_context_chars)
         if e("CHEF_FRONTEND_DIST"):

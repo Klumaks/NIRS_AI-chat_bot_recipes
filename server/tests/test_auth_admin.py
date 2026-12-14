@@ -47,7 +47,7 @@ def test_session_token_not_stored_in_db_and_expiry(client_factory, settings):
     api = client_factory()
     api.register_login("exp@test.ru")
     token = api.c.cookies.get("chef_session")
-    conn = connect(settings.db_path)
+    conn = connect(settings.database_url)
     rows = [dict(r) for r in conn.execute("SELECT * FROM sessions")]
     assert rows and token not in str(rows)  # хранится только хеш
     conn.execute("UPDATE sessions SET expires_at = '2000-01-01T00:00:00.000Z'")
@@ -59,7 +59,7 @@ def test_session_token_not_stored_in_db_and_expiry(client_factory, settings):
 def test_idle_session_expires(client_factory, settings):
     api = client_factory()
     api.register_login("idle@test.ru")
-    conn = connect(settings.db_path)
+    conn = connect(settings.database_url)
     conn.execute("UPDATE sessions SET last_seen_at = '2000-01-01T00:00:00.000Z'")
     conn.close()
     assert api.get("/auth/me").status_code == 401
@@ -154,13 +154,13 @@ def test_activity_retention_30_days(client_factory, make_admin, settings, app):
     email, pw = make_admin()
     admin = client_factory()
     admin.post("/auth/login", {"email": email, "password": pw})
-    conn = connect(settings.db_path)
+    conn = connect(settings.database_url)
     conn.execute("INSERT INTO events(occurred_at, user_id, event_type, status, duration_ms, request_id) "
                  "VALUES ('2000-01-01T00:00:00.000Z', NULL, 'login', 'ok', 1, 'old-req')")
     conn.execute("INSERT INTO diagnostics(request_id, created_at, data_json) VALUES ('old-req', '2000-01-01T00:00:00.000Z', '{}')")
     app.state.activity.purge(conn, force=True)
-    assert conn.execute("SELECT COUNT(*) FROM events WHERE request_id='old-req'").fetchone()[0] == 0
-    assert conn.execute("SELECT COUNT(*) FROM diagnostics WHERE request_id='old-req'").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) AS total FROM events WHERE request_id='old-req'").fetchone()["total"] == 0
+    assert conn.execute("SELECT COUNT(*) AS total FROM diagnostics WHERE request_id='old-req'").fetchone()["total"] == 0
     conn.close()
 
 

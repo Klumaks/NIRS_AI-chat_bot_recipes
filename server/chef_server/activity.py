@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-import sqlite3
+from psycopg import Connection
 import threading
 import time
 from contextlib import contextmanager
@@ -65,7 +65,7 @@ class ActivityLog:
         self._last_purge = 0.0
         self._lock = threading.Lock()
 
-    def record(self, conn: sqlite3.Connection, trace: Trace, event_type: str, user_id: str | None,
+    def record(self, conn: Connection, trace: Trace, event_type: str, user_id: str | None,
                status: str = "ok", target_user_id: str | None = None,
                assigned_role: str | None = None, recipe_id: int | None = None,
                count: int | None = None, corpus_version: str | None = None) -> None:
@@ -73,19 +73,20 @@ class ActivityLog:
         ts = now()
         conn.execute(
             "INSERT INTO events(occurred_at, user_id, event_type, status, duration_ms, request_id,"
-            " target_user_id, assigned_role, recipe_id, count, corpus_version) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " target_user_id, assigned_role, recipe_id, count, corpus_version) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             (ts, user_id, event_type, status, trace.elapsed_ms(), trace.request_id,
              target_user_id, assigned_role, recipe_id, count, corpus_version))
-        conn.execute("INSERT OR REPLACE INTO diagnostics(request_id, created_at, data_json) VALUES (?,?,?)",
+        conn.execute("INSERT INTO diagnostics(request_id, created_at, data_json) VALUES (%s,%s,%s) "
+                     "ON CONFLICT(request_id) DO UPDATE SET created_at = excluded.created_at, data_json = excluded.data_json",
                      (trace.request_id, ts, dumps(trace.diagnostic())))
         self.purge(conn)
 
-    def purge(self, conn: sqlite3.Connection, force: bool = False) -> None:
+    def purge(self, conn: Connection, force: bool = False) -> None:
         """Удаляет события и диагностику старше срока хранения (30 дней). Чаты не затрагиваются."""
         with self._lock:
             if not force and time.monotonic() - self._last_purge < 600:
                 return
             self._last_purge = time.monotonic()
         border = iso(utcnow() - timedelta(days=self.retention_days))
-        conn.execute("DELETE FROM events WHERE occurred_at < ?", (border,))
-        conn.execute("DELETE FROM diagnostics WHERE created_at < ?", (border,))
+        conn.execute("DELETE FROM events WHERE occurred_at < %s", (border,))
+        conn.execute("DELETE FROM diagnostics WHERE created_at < %s", (border,))
