@@ -26,6 +26,7 @@ class BM25Index:
         self.idf: dict[str, float] = {}
         self.N = 0
         self.avgdl = 0.0
+        self.ranking = None  # Политика рецептов подключается после загрузки корпуса.
 
     # ------------------------------------------------------------ построение
     def build(self, docs_tokens: Iterable[Sequence[str]]) -> "BM25Index":
@@ -72,26 +73,32 @@ class BM25Index:
         for term in set(query_tokens):
             for doc_id, _ in self.postings.get(term, ()):
                 cnt[doc_id] += 1
+        excluded = getattr(query_tokens, "excluded", ())
+        if self.ranking and excluded:
+            return {d: n for d, n in cnt.items() if self.ranking.allowed(d, excluded)}
         return cnt
 
     def search(self, query_tokens: Sequence[str], k: int | None = 10,
                require_all: bool = False, coverage_first: bool = False) -> list[tuple[int, float]]:
-        """Документы по невозрастанию BM25 (при равенстве — меньший id выше).
+        """По умолчанию сортируем по убыванию BM25, затем по номеру документа.
 
         k=None — вернуть все найденные документы, а не только top-k.
         require_all=True — оставить только документы, содержащие ВСЕ термы запроса.
         coverage_first=True — сначала документы, где совпало больше разных термов запроса,
-        внутри группы — по BM25 (переранжирование по покрытию запроса).
+        внутри группы — по BM25 с дополнительными правилами, если они подключены.
         """
         acc = self.scores(query_tokens)
-        cnt = self.matched_counts(query_tokens) if (require_all or coverage_first) else {}
-        if require_all:
-            need = len(set(query_tokens))
-            acc = {d: s for d, s in acc.items() if cnt[d] == need}
+        excluded = getattr(query_tokens, "excluded", ())
+        cnt = self.matched_counts(query_tokens) if (require_all or coverage_first or excluded) else {}
+        if require_all or excluded:
+            need = len(set(query_tokens)) if require_all else 1
+            acc = {d: s for d, s in acc.items() if cnt.get(d, 0) >= need}
         if coverage_first:
             key = lambda x: (-cnt[x[0]], -x[1], x[0])  # noqa: E731
         else:
             key = lambda x: (-x[1], x[0])  # noqa: E731
+        if coverage_first and self.ranking:
+            return self.ranking.top(acc, query_tokens, cnt, key, k)
         if k is None:
             return sorted(acc.items(), key=key)
         return heapq.nsmallest(k, acc.items(), key=key)
