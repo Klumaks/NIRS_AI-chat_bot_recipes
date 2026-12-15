@@ -17,7 +17,7 @@ def main():
     docs = read("documents.json")
     questions = read("questions.json")
     by_id = {r["id"]: r for r in docs}
-    search = RecipeSearcher.build(docs, mode="lemma")
+    search = RecipeSearcher.build(docs, mode="lemma", enhanced=False)  # Зафиксированный поиск КТ2
     if search.mode != "lemma":
         raise RuntimeError("Для воспроизведения установите pymorphy3.")
     results = []

@@ -1,0 +1,30 @@
+{
+  "Recall@5": 1.0,
+  "MRR@30": 1.0,
+  "runs": {
+    "P1": {
+      "correct": 4,
+      "rejections": 5,
+      "E3": 6,
+      "formatted_ids": 19,
+      "Accuracy": 0.4,
+      "Correct Rejection Rate": 1.0
+    },
+    "P2": {
+      "correct": 7,
+      "rejections": 3,
+      "E3": 3,
+      "formatted_ids": 0,
+      "Accuracy": 0.7,
+      "Correct Rejection Rate": 0.6
+    },
+    "P3": {
+      "correct": 9,
+      "rejections": 3,
+      "E3": 1,
+      "formatted_ids": 29,
+      "Accuracy": 0.9,
+      "Correct Rejection Rate": 0.6
+    }
+  }
+}

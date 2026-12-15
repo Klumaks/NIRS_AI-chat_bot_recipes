@@ -4,15 +4,29 @@ import type { SelectedRecipe, RagValidation } from "../api/types";
 export const MAX_JSONL_BYTES = 5 * 1024 * 1024;
 export const MAX_JSONL_RECORDS = 1000;
 const name = z.string().trim().min(1, "Поле не должно быть пустым");
-const number = z.number().finite().nonnegative().nullable().optional();
+const clean = name.transform((s) => s.replace(/\s+/g, " "));
+const ingredient = clean.transform((s) => {
+  const first = s.toLowerCase().split(" ")[0];
+  return /^(яйц|яичн|(?:желток|желтки|белок|белки)$)/.test(first)
+    ? s.replace(/\s+курин(?:ые|ое|ый)(?![\p{L}\p{N}_])/giu, "").trim() : s;
+});
+const nutrient = (label: string, max: number) => z.number().finite()
+  .min(0, label + " — минимум 0").max(max, label + " — максимум " + max).nullable().optional();
 export const ragRecipeSchema = z.object({
-  title: name,
-  ingredients: z.array(z.object({ name, amount: name.nullable().optional() })).min(2, "Нужно минимум два ингредиента"),
+  title: clean,
+  ingredients: z.array(z.object({ name: ingredient, amount: clean.nullable().optional() }))
+    .min(2, "Нужно минимум два ингредиента")
+    .refine((items) => new Set(items.map((i) => i.name.toLowerCase())).size === items.length,
+      "После очистки есть повторяющиеся ингредиенты. Объедините их и проверьте количества."),
   url: z.string().url("Нужна ссылка на источник").refine((s) => /^https?:\/\//i.test(s), "Источник должен использовать HTTP/HTTPS"),
   description: name.nullable().optional(),
   steps: z.array(name).optional(),
-  nutrition_per_100g: z.object({ kcal: number, protein_g: number, fat_g: number, carbs_g: number }).optional(),
-  total_time_minutes: z.number().int().positive().nullable().optional(),
+  nutrition_per_100g: z.object({
+    kcal: nutrient("Калорийность, ккал", 900), protein_g: nutrient("Белки, г", 100),
+    fat_g: nutrient("Жиры, г", 100), carbs_g: nutrient("Углеводы, г", 100),
+  }).nullish().transform((v) => v ?? undefined),
+  total_time_minutes: z.number().int("Время укажите целым числом минут").min(1, "Минимум 1 минута")
+    .max(43200, "Время приготовления не более 43 200 минут (30 суток)").nullable().optional(),
   id: z.number().int().optional(),
   source: z.string().optional(),
 });

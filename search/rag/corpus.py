@@ -55,11 +55,12 @@ def clean_ingredient_name(name: str) -> str:
     name = clean_text(name)
     first = name.lower().split(" ", 1)[0]
     if first.startswith(("яйц", "яичн")) or first in {"желток", "желтки", "белок", "белки"}:
-        name = re.sub(r"\s*куриные?|\s*куриное|\s*куриный", "", name, flags=re.I).strip()
+        name = re.sub(r"\s+курин(?:ые|ое|ый)\b", "", name, flags=re.I).strip()
     return name
 
 
-def _clean_ingredients(pairs) -> list[dict]:
+def clean_ingredients(pairs) -> list[dict]:
+    """Очистить пары (название, количество), сохранив первую запись каждого продукта."""
     out, seen = [], set()
     for name, amount in pairs:
         if not isinstance(name, str):
@@ -83,7 +84,21 @@ def parse_ingredients(raw: str) -> list[dict]:
         return []
     if not isinstance(data, dict):
         return []
-    return _clean_ingredients(data.items())
+    return clean_ingredients(data.items())
+
+
+NUTRITION_LIMITS = {"kcal": MAX_KCAL_100G, "protein_g": 100, "fat_g": 100, "carbs_g": 100}
+
+
+def valid_nutrient(key: str, value) -> bool:
+    """Диапазон известного значения на 100 г. Пропуски обрабатывает источник данных."""
+    return type(value) in (float, int) and 0 <= value <= NUTRITION_LIMITS[key]
+
+
+def valid_minutes(value) -> bool:
+    """Положительное целое число минут в пределах периода, принятого для корпуса."""
+    return (type(value) in (float, int) and 1 <= value <= MAX_TIME_MINUTES
+            and value == int(value))
 
 
 def parse_time(raw) -> int | None:
@@ -94,7 +109,7 @@ def parse_time(raw) -> int | None:
     if not m:
         return None
     v = int(m.group(1))
-    return v if 0 < v <= MAX_TIME_MINUTES else None
+    return v if valid_minutes(v) else None
 
 
 def parse_int(raw) -> int | None:
@@ -116,12 +131,9 @@ def parse_nutrition(nae) -> dict:
     if not isinstance(h, dict):
         return empty
     vals = {"kcal": h.get("kcal"), "protein_g": h.get("protein"), "fat_g": h.get("fats"), "carbs_g": h.get("carb")}
-    if any(not isinstance(v, (int, float)) for v in vals.values()):
+    if any(not valid_nutrient(k, v) for k, v in vals.items()):
         return empty
     if all(v == 0 for v in vals.values()):
-        return empty
-    if vals["kcal"] < 0 or vals["kcal"] > MAX_KCAL_100G or any(
-            v < 0 or v > 100 for k, v in vals.items() if k != "kcal"):
         return empty
     return {k: round(float(v), 1) for k, v in vals.items()}
 
@@ -144,7 +156,7 @@ def prepare_detail(raw_path: Path, out_path: Path = DEFAULT_OUT) -> dict:
     offsets: list[int] = []
     n = 0
     with open(raw_path, encoding="utf-8") as src, \
-            open(out_path, "w", encoding="utf-8") as out, \
+            open(out_path, "w", encoding="utf-8", newline="\n") as out, \
             open(STEPS_PATH, "wb") as steps_out:
         for line in src:
             if not line.strip():
@@ -152,7 +164,7 @@ def prepare_detail(raw_path: Path, out_path: Path = DEFAULT_OUT) -> dict:
             row = json.loads(line)
             stats["raw"] += 1
             title = clean_text(row.get("title") or "")
-            ingredients = _clean_ingredients(
+            ingredients = clean_ingredients(
                 (i.get("name"), i.get("count")) for i in (row.get("ingredients") or []) if isinstance(i, dict))
             if not title:
                 stats["skip_no_title"] += 1
@@ -228,7 +240,7 @@ def prepare(raw_path: Path, out_path: Path = DEFAULT_OUT) -> dict:
     seen = set()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     n = 0
-    with open(out_path, "w", encoding="utf-8") as out:
+    with open(out_path, "w", encoding="utf-8", newline="\n") as out:
         for row in load_raw(raw_path):
             stats["raw"] += 1
             title = clean_text(row.get("name") or "")

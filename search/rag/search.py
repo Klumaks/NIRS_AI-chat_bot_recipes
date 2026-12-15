@@ -24,11 +24,13 @@ import argparse
 import json
 import math
 import time
+from copy import copy
 from pathlib import Path
 
 from .bm25 import BM25Index
 from .corpus import DEFAULT_OUT as CORPUS_PATH, StepsStore, doc_text, load_corpus, load_meta
 from .text import get_normalizer
+from .ranking import QueryNormalizer, RecipeRanking
 
 DATA = Path(__file__).resolve().parent.parent / "data"
 
@@ -91,10 +93,12 @@ def matches_filters(recipe: dict, filters: dict) -> bool:
 
 
 class RecipeSearcher:
-    def __init__(self, corpus: list[dict], index: BM25Index, mode: str):
+    def __init__(self, corpus: list[dict], index: BM25Index, mode: str, *, enhanced: bool = True):
         self.corpus = corpus
-        self.index = index
-        self.normalizer = get_normalizer(mode)
+        self.index = copy(index)  # Режимы могут разделять неизменяемые списки индекса.
+        self._text = get_normalizer(mode)
+        self.normalizer = QueryNormalizer(self._text) if enhanced else self._text
+        self.index.ranking = RecipeRanking(corpus, self._text, index) if enhanced else None
         self.mode = self.normalizer.mode
         self._modifiers = {self.normalizer.word(w) for w in MODIFIERS}
         self._by_id = {r["id"]: i for i, r in enumerate(corpus)}
@@ -103,10 +107,11 @@ class RecipeSearcher:
 
     # ------------------------------------------------------------------
     @classmethod
-    def build(cls, corpus: list[dict], mode: str = "lemma", k1: float = 1.5, b: float = 0.75):
+    def build(cls, corpus: list[dict], mode: str = "lemma", k1: float = 1.5, b: float = 0.75,
+              *, enhanced: bool = True):
         norm = get_normalizer(mode)
         index = BM25Index(k1=k1, b=b).build(norm.tokens(doc_text(r)) for r in corpus)
-        return cls(corpus, index, norm.mode)
+        return cls(corpus, index, norm.mode, enhanced=enhanced)
 
     @classmethod
     def load(cls, mode: str = "lemma", corpus_path: Path = CORPUS_PATH) -> "RecipeSearcher":
@@ -144,6 +149,9 @@ class RecipeSearcher:
         q_tokens = self.normalizer.tokens(query)
         cov = rank == "coverage"
         if not any(filters.values()):
+            if getattr(q_tokens, "excluded", ()):
+                hits = self.index.search(q_tokens, None, require_all, coverage_first=cov)
+                return q_tokens, hits[:k], len(hits)
             return q_tokens, self.index.search(q_tokens, k, require_all, coverage_first=cov), None
         ranked = [(d, s) for d, s in self.index.search(q_tokens, None, require_all, coverage_first=cov)
                   if matches_filters(self.corpus[d], filters)]
@@ -156,7 +164,8 @@ class RecipeSearcher:
 
         k=None — все найденные; require_all=True — только рецепты со всеми продуктами запроса.
         rank="coverage" (по умолчанию) — сначала рецепты, где совпало больше продуктов из запроса,
-        при равенстве — по BM25; rank="bm25" — чистый BM25.
+        при равенстве учитываем BM25, тип блюда и состав. rank="bm25" отключает бонусы.
+        «Без X» проверяет состав до отсечения в обоих режимах. score — исходный балл BM25.
         filters — КБЖУ на 100 г и максимальное время (формат как в contracts.md); применяются
         ко всем найденным рецептам до отбора top-k.
         """
@@ -170,7 +179,7 @@ class RecipeSearcher:
         items = []
         for doc_id, score in ranked:
             r = self.corpus[doc_id]
-            doc_terms = set(self.normalizer.tokens(doc_text(r)))
+            doc_terms = set(self._text.tokens(doc_text(r)))
             items.append({
                 **self._card(r),
                 "score": round(score, 4),
@@ -204,7 +213,7 @@ class RecipeSearcher:
         for ing in recipe["ingredients"]:
             if ing["name"].lower().replace("ё", "е") in PANTRY:
                 continue
-            toks = [t for t in self.normalizer.tokens(ing["name"]) if t not in self._modifiers]
+            toks = [t for t in self._text.tokens(ing["name"]) if t not in self._modifiers]
             if any(t in q_set for t in toks):
                 continue
             missing.append(ing["name"])
