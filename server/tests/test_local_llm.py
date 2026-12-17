@@ -12,7 +12,7 @@ from conftest import RECIPES
 
 def test_status_is_not_shown_in_text():
     raw = '{"answer":"Нет данных, поэтому status: insufficient_context","status":"insufficient_context"}'
-    assert parse_answer(raw, 3) == ("insufficient_context", "Нет данных", [])
+    assert parse_answer(raw, 3) == ("insufficient_context", "Нет данных", [], False)
 
 
 def test_long_recipe_keeps_original_step_numbers(fake_llm):

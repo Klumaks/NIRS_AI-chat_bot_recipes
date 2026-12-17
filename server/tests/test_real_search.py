@@ -47,8 +47,8 @@ def test_real_bm25_selection_filters_and_incomplete(settings, real_search):
         if not (SEARCH / "data" / "steps.jsonl").exists():
             rid = out["items"][0]["recipe_id"]
             r = c.post(f"/api/v1/selections/{sel['selection_id']}/recipe", json={"recipe_id": rid}, headers=ORIGIN)
-            assert r.status_code == 409 and r.json()["error"]["code"] == "RECIPE_INCOMPLETE"
-            assert r.json()["error"]["source_url"].startswith("https://www.povarenok.ru/")
+            assert r.status_code == 200 and r.json()["steps"] == []
+            assert r.json()["url"].startswith("https://www.povarenok.ru/")
         health = c.get("/api/v1/health").json()
         assert health["database"] == {"engine": "postgresql", "ready": True}
         assert health["search"]["ready"] and health["search"]["mode"] in {"lemma", "stem"}

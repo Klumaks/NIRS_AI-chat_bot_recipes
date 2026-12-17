@@ -183,12 +183,10 @@ def select_recipe(selection_id: str, request: Request, payload=Body(None),
     if full is None or full["url"] != shown[recipe_id]["url"]:
         _fail(request, conn, trace, "select_recipe", user.user_id,
               ApiError(409, "RECIPE_UNAVAILABLE", "Рецепт недоступен в версии этого подбора. Начните новый подбор."))
-    if not full["steps"]:
-        _fail(request, conn, trace, "select_recipe", user.user_id,
-              ApiError(409, "RECIPE_INCOMPLETE", "В источнике нет шагов приготовления этого рецепта.",
-                       source_url=full["url"]))
     full["missing_ingredients"] = shown[recipe_id]["missing_ingredients"]
     conversation_id, t = new_id(), now()
+    greeting = ("Можно задавать вопросы по рецепту." if full["steps"]
+                else "В каталоге нет шагов приготовления. Можно спросить про состав или пропорции.")
     with trace.stage("Снимок рецепта и новая ветка вопросов"):
         with conn.transaction():
             _owned_selection(conn, user, selection_id, lock=True)
@@ -200,7 +198,7 @@ def select_recipe(selection_id: str, request: Request, payload=Body(None),
             conn.execute("INSERT INTO messages(message_id, chat_id, conversation_id, role, text, recipe_id, created_at)"
                          " VALUES (%s,%s,%s,%s,%s,%s,%s)",
                          (new_id(), sel["chat_id"], conversation_id, "assistant",
-                          f"Выбран рецепт «{full['title']}». Можно задавать вопросы по его шагам.", recipe_id, t))
+                          f"Выбран рецепт «{full['title']}». {greeting}", recipe_id, t))
     trace.skip("LLM")
     request.app.state.activity.record(conn, trace, "select_recipe", user.user_id)
     return {**full, "chat_id": sel["chat_id"], "conversation_id": conversation_id, "request_id": rid(request)}
@@ -253,10 +251,6 @@ def ask(conversation_id: str, request: Request, payload=Body(None)):
         if conv["active_conversation_id"] != conversation_id:
             _fail(request, conn, trace, "question", user.user_id,
                   ApiError(409, "RECIPE_UNAVAILABLE", "Выбрано другое блюдо: вопросы задаются по текущему рецепту."))
-        if not recipe.get("steps"):  # снимок без шагов продолжать нельзя (не создаётся сервером)
-            _fail(request, conn, trace, "question", user.user_id,
-                  ApiError(409, "RECIPE_UNAVAILABLE",
-                           "Сохранённый рецепт доступен только для чтения. Начните новый подбор."))
         with trace.stage("Контекст выбранного рецепта и ветки"):
             history = [{"role": r["role"], "text": r["text"]} for r in conn.execute(
                 "SELECT role, text FROM messages WHERE conversation_id = %s AND (role = 'user' OR reply_to IS NOT NULL)"
@@ -268,13 +262,14 @@ def ask(conversation_id: str, request: Request, payload=Body(None)):
         with trace.stage("LLM"):
             trace.info["llm_called"] = llm.configured
             result = llm.answer(recipe, history, text)
+            trace.info["llm_called"] = result.llm_called
     except LLMUnavailable as exc:
         trace.info["error_code"] = f"LLM_UNAVAILABLE:{exc.code}"
         with pool.connection() as conn:
             st.activity.record(conn, trace, "question", user.user_id, status="error")
         raise llm_unavailable()
     sources = ([{"recipe_id": recipe["recipe_id"], "url": recipe["url"], "step_numbers": result.step_numbers}]
-               if result.status == "answered" else [])
+               if result.status == "answered" and not result.advice else [])
     t = now()
     with pool.connection() as conn:
         with trace.stage("Сохранение вопроса и ответа"):
@@ -334,21 +329,19 @@ def get_chat(chat_id: str, request: Request, conn: Connection = Depends(get_conn
         raise not_found()
     sel = conn.execute("SELECT * FROM selections WHERE chat_id = %s", (chat_id,)).fetchone()
     messages = [_message(r) for r in conn.execute("SELECT * FROM messages WHERE chat_id = %s ORDER BY seq", (chat_id,))]
-    selected, resume = None, "ready"
+    selected = None
     if chat["active_conversation_id"]:
         conv = conn.execute("SELECT recipe_json FROM conversations WHERE conversation_id = %s",
                             (chat["active_conversation_id"],)).fetchone()
         if conv:
             selected = json.loads(conv["recipe_json"])
-            if not selected.get("steps"):
-                resume = "recipe_unavailable"
     selection = _selection_payload(sel)
     return ok(request, {
         "chat_id": chat["chat_id"], "title": chat["title"], "created_at": chat["created_at"],
         "updated_at": chat["updated_at"], "messages": messages, "selection_id": sel["selection_id"],
         "products_text": chat["products_text"], "filters": selection["filters"],
         "selected_recipe": selected, "conversation_id": chat["active_conversation_id"] if selected else None,
-        "resume_status": resume, "selection": selection})
+        "resume_status": "ready", "selection": selection})
 
 
 @router.delete("/chats/{chat_id}", status_code=204)

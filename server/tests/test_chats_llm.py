@@ -98,15 +98,27 @@ def test_filters_bounds_null_whole_selection_and_reset(client_factory):
 
 
 # ------------------------------------------------------------------------------ рецепт
-def test_recipe_selection_and_incomplete(client_factory):
+def test_recipe_selection_and_incomplete(client_factory, fake_llm):
     api = client_factory()
     api.register_login("recipe@test.ru")
     sel = _start(api, "рис")
     assert api.post(f"/selections/{sel['selection_id']}/recipe", {"recipe_id": 999}).status_code == 404
     assert api.post(f"/selections/{sel['selection_id']}/recipe", {"recipe_id": "1"}).status_code == 400
     r = api.post(f"/selections/{sel['selection_id']}/recipe", {"recipe_id": 4})
-    assert r.status_code == 409 and r.json()["error"]["code"] == "RECIPE_INCOMPLETE"
-    assert r.json()["error"]["source_url"] == "https://example.test/r/4"
+    assert r.status_code == 200 and r.json()["steps"] == []
+    partial = r.json()
+    assert partial["url"] == "https://example.test/r/4"
+    assert partial["ingredients"] and "steps" not in partial["provenance"]
+    chat = api.get("/chats/" + sel["chat_id"]).json()
+    assert chat["resume_status"] == "ready" and chat["conversation_id"] == partial["conversation_id"]
+    path = f"/conversations/{partial['conversation_id']}/messages"
+    count = len(fake_llm.requests)
+    reply = api.post(path, {"message_id": "step", "text": "Что делать на втором шаге?"}).json()
+    assert reply["status"] == "insufficient_context" and reply["sources"] == []
+    assert len(fake_llm.requests) == count
+    fake_llm.reply = {"answer": "Используйте 300 г.", "status": "answered", "step_numbers": [2]}
+    reply = api.post(path, {"message_id": "ingredients", "text": "Что входит в состав?"}).json()
+    assert reply["status"] == "answered" and reply["sources"][0]["step_numbers"] == []
     rec = _choose(api, sel, 1)
     assert rec["recipe_id"] == 1 and rec["steps"][0] == "Нарезать курицу и лук."
     assert rec["ingredients"][3] == {"name": "Вода", "amount": "300 мл"}
@@ -234,7 +246,7 @@ def test_context_budget_keeps_recipe_and_question():
     assert msgs[0]["role"] == "system" and "РЕЦЕПТ" in msgs[0]["content"]
     assert msgs[-1]["content"] == "вопрос" and [m["content"] for m in msgs[1:-1]] == ["новое"]
     assert parse_answer('```json\n{"status":"answered","answer":"Ок","step_numbers":["1",5]}\n```', 2) == (
-        "answered", "Ок", [1])
+        "answered", "Ок", [1], False)
 
 
 # ------------------------------------------------------------------------------ история и доступ

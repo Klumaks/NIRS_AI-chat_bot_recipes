@@ -441,6 +441,7 @@ function RecipeView({
         </section>
         <section className="steps-panel">
           <h2>Как приготовить</h2>
+          {r.steps.length === 0 && <p>В каталоге нет шагов приготовления.</p>}
           <ol>
             {r.steps.map((s, i) => (
               <li key={i}>
@@ -475,7 +476,9 @@ function RecipeView({
       )}
       <section className="conversation">
         <h2>Готовим вместе</h2>
-        <p className="muted">Задайте вопрос по выбранному рецепту.</p>
+        <p className="muted">{r.steps.length
+          ? "Спросите о рецепте или уточните, как адаптировать его под свои продукты."
+          : "Спросите о составе, пропорциях или замене ингредиентов."}</p>
         <div className="messages" aria-live="polite">
           {current.map((m) => (
             <div className={"message " + m.role} key={m.message_id}>
@@ -483,7 +486,7 @@ function RecipeView({
               <p>{m.text}</p>
               {m.sources?.map((s, i) => (
                 <a key={i} href={s.url} target="_blank" rel="noreferrer">
-                  Источник · шаг {s.step_numbers.join(", ")}
+                  {s.step_numbers.length ? "Источник · шаг " + s.step_numbers.join(", ") : "Источник рецепта"}
                 </a>
               ))}
             </div>

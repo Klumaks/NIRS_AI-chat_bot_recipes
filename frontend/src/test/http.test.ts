@@ -302,8 +302,8 @@ describe("HTTP mock contract, not component fixture injection", () => {
       { recipe_id: 7 },
       c,
     );
-    expect(r.status).toBe(409);
-    expect((await r.json()).error.code).toBe("RECIPE_INCOMPLETE");
+    expect(r.status).toBe(200);
+    expect(await r.json()).toMatchObject({ recipe_id: 7, steps: [] });
     await setMode("normal");
     const selected = await (
       await req(
@@ -425,8 +425,8 @@ describe("administrative demo RAG", () => {
     const selection = await (await req("/selections", "POST", { products_text: "гречка" }, c)).json();
     expect(selection.items).toHaveLength(1);
     const response = await req(`/selections/${selection.selection_id}/recipe`, "POST", { recipe_id: 8 }, c);
-    expect(response.status).toBe(409);
-    expect((await response.json()).error).toMatchObject({ code: "RECIPE_INCOMPLETE", source_url: newRecipe.url });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ steps: [], url: newRecipe.url });
   });
   it("migrates legacy storage without resetting users or snapshots", async () => {
     const cookie = await login();

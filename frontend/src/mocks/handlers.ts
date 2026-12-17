@@ -592,13 +592,6 @@ export const handlers = [
       const recipe = source(s, chat).find((r) => r.recipe_id === b.recipe_id);
       if (!recipe) fail(404, "NOT_FOUND", "Рецепт не найден в этом подборе.");
       const full = recipe as SelectedRecipe;
-      if (!full.steps.length)
-        fail(
-          409,
-          "RECIPE_INCOMPLETE",
-          "В источнике нет проверенных шагов приготовления.",
-          full.url,
-        );
       chat.selected_recipe = {
         ...structuredClone(full),
         missing_ingredients: recipe!.missing_ingredients,
@@ -613,7 +606,8 @@ export const handlers = [
         text:
           "Выбран рецепт «" +
           full.title +
-          "». Можно задавать вопросы по его шагам.",
+          (full.steps.length ? "». Можно задавать вопросы по рецепту."
+            : "». В каталоге нет шагов приготовления. Можно спросить про состав или пропорции."),
         created_at: now(),
         recipe_id: full.recipe_id,
         conversation_id: chat.conversation_id,
@@ -683,8 +677,10 @@ export const handlers = [
       const recipe = chat.selected_recipe!;
       const q = (b.text as string).toLowerCase();
       const insufficient =
-        /температур|замен|калори|сколько градусов|друг.{0,5}блюд/.test(q);
-      const answer = insufficient
+        !recipe.steps.length || /температур|замен|калори|сколько градусов|друг.{0,5}блюд/.test(q);
+      const answer = !recipe.steps.length
+        ? "В каталоге нет шагов приготовления. Состав и ссылка доступны в карточке."
+        : insufficient
         ? "В сохранённом рецепте нет этих сведений. Я не буду придумывать параметры или замену ингредиентов."
         : recipe.steps[1] || recipe.steps[0];
       const sources = insufficient

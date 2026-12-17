@@ -452,8 +452,9 @@ test("admin adds and imports demo RAG data; user finds recipes and is denied adm
   await page.getByLabel("Ваши продукты").fill("чечевица, сельдерей");
   await page.getByRole("button", { name: "Отправить", exact: true }).click();
   await page.getByRole("button", { name: "Открыть рецепт" }).click();
-  await expect(page.getByRole("alert")).toContainText("нет проверенных шагов");
-  await expect(page.getByRole("link", { name: "Открыть источник", exact: true })).toHaveAttribute("href", imported.url);
+  await expect(page.getByText("В каталоге нет шагов приготовления.", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Вопрос по рецепту", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Источник рецепта", exact: true })).toHaveAttribute("href", imported.url);
   await page.goto("/admin/rag");
   await expect(page).toHaveURL(/\/403$/);
   await expect(page.getByRole("link", { name: "Данные RAG", exact: true })).toHaveCount(0);
